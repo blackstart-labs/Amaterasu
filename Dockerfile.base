@@ -21,7 +21,7 @@
 #  Or native (faster, no QEMU):
 #    docker build -f Dockerfile.base -t amaterasu-base:latest .
 # =============================================================================
-FROM rust:1.96-bookworm AS rust-builder
+FROM rust:1.100-bookworm AS rust-builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3-dev python3-venv \
     && rm -rf /var/lib/apt/lists/* \
@@ -31,7 +31,7 @@ WORKDIR /build/rust-core
 COPY rust-core/ ./
 RUN /build/venv/bin/maturin build --locked --release --strip --out /dist
 
-FROM golang:1.26-bookworm AS go-builder
+FROM golang:1.27-bookworm AS go-builder
 WORKDIR /build/go-engine
 COPY go-engine/go.mod go-engine/go.sum ./
 RUN go mod download

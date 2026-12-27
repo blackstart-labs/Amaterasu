@@ -44,8 +44,8 @@ from bot.core.tg_client import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_WZGRAM_VERSION = "3.1.7"
-EXPECTED_WARPCRYPTO_VERSION = "2.0.8"
+EXPECTED_WZGRAM_VERSION = "3.1.8"
+EXPECTED_WARPCRYPTO_VERSION = "2.1.0"
 
 
 def upload_client(*, premium):
@@ -58,6 +58,8 @@ def upload_client(*, premium):
     client.media_sessions = {}
     client._media_sessions_locks = {}
     client._media_pool_demand = {}
+    client._media_pool_users = {}
+    client._transfer_shared = {}
     client.save_file_semaphore = asyncio.Semaphore(8)
     ids = iter(range(100, 200))
     client.rnd_id = lambda: next(ids)
@@ -1382,7 +1384,7 @@ async def test_native_simultaneous_uploads_recover_without_losing_parts(monkeypa
         save_file_semaphore=asyncio.Semaphore(2),
         loop=asyncio.get_running_loop(),
         executor=None,
-        read_ahead_slots=asyncio.Semaphore(16),
+        read_ahead_slots=asyncio.Semaphore(16), _transfer_shared={},
         storage=SimpleNamespace(dc_id=AsyncMock(return_value=2)),
         rnd_id=lambda: next(file_ids),
     )
@@ -1435,7 +1437,7 @@ async def test_native_upload_releases_workers_and_budgets_after_abort(monkeypatc
     client = SimpleNamespace(
         me=SimpleNamespace(is_bot=True, is_premium=False),
         save_file_semaphore=asyncio.Semaphore(1), loop=asyncio.get_running_loop(),
-        executor=None, read_ahead_slots=asyncio.Semaphore(16),
+        executor=None, read_ahead_slots=asyncio.Semaphore(16), _transfer_shared={},
         storage=SimpleNamespace(dc_id=AsyncMock(return_value=2)), rnd_id=lambda: 123,
     )
 
@@ -1496,7 +1498,7 @@ async def test_five_helpers_reuse_bounded_upload_slots_without_retaining_workers
             me=SimpleNamespace(is_bot=True, is_premium=False),
             save_file_semaphore=asyncio.Semaphore(2),
             loop=asyncio.get_running_loop(), executor=None,
-            read_ahead_slots=asyncio.Semaphore(16),
+            read_ahead_slots=asyncio.Semaphore(16), _transfer_shared={},
             storage=SimpleNamespace(dc_id=AsyncMock(return_value=2)), rnd_id=next_id,
         )
 

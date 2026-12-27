@@ -10,7 +10,7 @@
 # built-in cloudflare_tunnel.py will handle it directly — no separate
 # tunnel container needed.
 
-FROM docker.io/library/alpine:3.24
+FROM docker.io/library/alpine:3.25
 
 RUN set -eux; \
     apk add --no-cache bash ca-certificates curl grep; \

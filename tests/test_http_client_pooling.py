@@ -49,7 +49,7 @@ async def test_shared_client_is_reused_and_closed(monkeypatch):
 
 def test_http2_extra_is_declared_for_the_enabled_transport():
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "httpx[http2]==0.28.1" in requirements
+    assert "httpx[http2]==0.29.0" in requirements
 
 
 def test_image_callers_use_the_shared_pool():

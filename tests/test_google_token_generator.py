@@ -283,12 +283,12 @@ def test_database_state_is_one_time_and_activation_is_explicit(monkeypatch, tmp_
 def test_google_and_web_dependency_versions_are_current_and_pinned():
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
 
-    assert "google-auth==2.56.3" in requirements
-    assert "google-auth-oauthlib==1.4.0" in requirements
-    assert "google-auth-httplib2==0.4.1" in requirements
-    assert "google-api-python-client==2.199.0" in requirements
-    assert "cryptography>=50.0.0" in requirements
-    assert "python-multipart>=0.0.32,<1" in requirements
+    assert "google-auth==2.63.7" in requirements
+    assert "google-auth-oauthlib==1.6.0" in requirements
+    assert "google-auth-httplib2==0.4.4" in requirements
+    assert "google-api-python-client==2.204.1" in requirements
+    assert "cryptography>=51.0.1" in requirements
+    assert "python-multipart>=0.0.37,<1" in requirements
 
 
 def test_desktop_flow_uses_loopback_pkce_and_requires_refresh_token(monkeypatch, tmp_path):
