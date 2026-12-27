@@ -9,9 +9,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/gotd/td/bin"
-	"github.com/gotd/td/telegram"
 )
 
 func TestSeekReturnsExactRangeAcrossChunks(t *testing.T) {
@@ -120,22 +117,6 @@ func TestRangePrefetchesConcurrentlyAndSendsInOrder(t *testing.T) {
 		!bytes.Equal(output[1:len(output)-1], bytes.Repeat([]byte{1}, chunkSize)) ||
 		output[len(output)-1] != 2 {
 		t.Fatal("prefetch emitted the wrong bytes or order")
-	}
-}
-
-type testPool struct{}
-
-func (*testPool) Close() error                                           { return nil }
-func (*testPool) Invoke(context.Context, bin.Encoder, bin.Decoder) error { return nil }
-
-func TestMediaClientReusesWorkerPool(t *testing.T) {
-	pool := &testPool{}
-	w := &worker{done: make(chan struct{}), pools: map[int]telegram.CloseInvoker{2: pool}}
-	for i := 0; i < 2; i++ {
-		client, err := w.mediaClient(context.Background(), 2)
-		if err != nil || client.Invoker() != pool {
-			t.Fatalf("pool reuse failed: %v", err)
-		}
 	}
 }
 

@@ -25,7 +25,15 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const chunkSize = 1024 * 1024
+const (
+	chunkSize = 1024 * 1024
+	// Downloads and streams on one bot each get two connections of four requests.
+	filePoolSize      = 4
+	fileConnRequests  = 4
+	requestsPerSource = 8
+	requestsPerStream = 8
+	uploadPoolSize    = 16 // as many parts in flight as WZGram
+)
 
 type Credentials struct {
 	AppID   int    `json:"app_id"`
@@ -65,9 +73,10 @@ type worker struct {
 	stop       context.CancelFunc
 	ready      chan struct{}
 	done       chan struct{}
-	slots      chan struct{}
-	poolMu     sync.Mutex
-	pools      map[int]telegram.CloseInvoker
+	downloads  *window
+	streams    *window
+	uploads    *window
+	err        error // why the client stopped; read only after done is closed
 	floodUntil atomic.Int64
 	lastUsed   atomic.Int64
 	active     atomic.Int64
@@ -79,6 +88,7 @@ type Engine struct {
 	mu         sync.Mutex
 	workers    map[Credentials]*worker
 	registered map[string]Credentials
+	tune       func(*telegram.Options) // lets tests use a local server
 }
 
 func (e *Engine) Register(cfg config.Registration) {
@@ -110,31 +120,21 @@ func (w *worker) release() {
 	w.active.Add(-1)
 }
 
+// mediaClient returns the client's cached pool to the media-only addresses of a DC;
+// Telegram limits downloads through the regular addresses to a few MiB/s per account.
 func (w *worker) mediaClient(ctx context.Context, dc int) (*tg.Client, error) {
-	w.poolMu.Lock()
-	defer w.poolMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case <-w.done:
-		return nil, errors.New("Telegram worker stopped")
-	default:
-	}
-	invoker := w.pools[dc]
-	if invoker == nil {
-		var err error
-		if dc == w.client.Config().ThisDC {
-			invoker, err = w.client.Pool(4)
-		} else {
-			invoker, err = w.client.DC(ctx, dc, 4)
-		}
-		if err != nil {
-			return nil, w.recordFlood(err)
-		}
-		w.pools[dc] = invoker
+	invoker, err := w.client.FileDC(ctx, dc)
+	if err != nil {
+		return nil, w.recordFlood(err)
 	}
 	return tg.NewClient(invoker), nil
+}
+
+func (w *worker) stopped() error {
+	if w.err != nil {
+		return fmt.Errorf("Telegram worker stopped: %w", w.err)
+	}
+	return errors.New("Telegram worker stopped")
 }
 
 func (e *Engine) getWorker(ctx context.Context, auth Credentials) (*worker, error) {
@@ -163,16 +163,22 @@ func (e *Engine) getWorker(ctx context.Context, auth Credentials) (*worker, erro
 		}
 		workerContext, stop := context.WithCancel(e.ctx)
 		w = &worker{
-			client: telegram.NewClient(auth.AppID, auth.AppHash, telegram.Options{
-				NoUpdates: true, SessionStorage: &session.StorageMemory{}, Resolver: resolver,
-			}),
-			stop: stop, ready: make(chan struct{}), done: make(chan struct{}), slots: make(chan struct{}, 8),
-			pools: make(map[int]telegram.CloseInvoker),
+			stop: stop, ready: make(chan struct{}), done: make(chan struct{}),
+			downloads: newWindow(requestsPerSource), streams: newWindow(requestsPerStream), uploads: newWindow(uploadPoolSize),
 		}
+		options := telegram.Options{
+			NoUpdates: true, SessionStorage: &session.StorageMemory{}, Resolver: resolver,
+			FilePoolSize: filePoolSize, FileConnRequests: fileConnRequests, UploadPoolSize: uploadPoolSize,
+			Middlewares: []telegram.Middleware{telegram.MiddlewareFunc(w.retryParts)},
+		}
+		if e.tune != nil {
+			e.tune(&options)
+		}
+		w.client = telegram.NewClient(auth.AppID, auth.AppHash, options)
 		e.workers[auth] = w
 		go func() {
 			defer stop()
-			_ = w.client.Run(workerContext, func(ctx context.Context) error {
+			w.err = w.client.Run(workerContext, func(ctx context.Context) error {
 				authCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
 				if _, err := w.client.Auth().Bot(authCtx, auth.Token); err != nil {
@@ -183,11 +189,6 @@ func (e *Engine) getWorker(ctx context.Context, auth Credentials) (*worker, erro
 				return ctx.Err()
 			})
 			close(w.done)
-			w.poolMu.Lock()
-			for _, pool := range w.pools {
-				_ = pool.Close()
-			}
-			w.poolMu.Unlock()
 			e.mu.Lock()
 			if e.workers[auth] == w {
 				delete(e.workers, auth)
@@ -203,7 +204,7 @@ func (e *Engine) getWorker(ctx context.Context, auth Credentials) (*worker, erro
 		return nil, ctx.Err()
 	case <-w.done:
 		w.release()
-		return nil, errors.New("Telegram worker stopped")
+		return nil, w.stopped()
 	case <-w.ready:
 		return w, nil
 	}
@@ -307,30 +308,51 @@ func (e *Engine) Cooldown(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (w *worker) fetch(ctx context.Context, rpc *tg.Client, location tg.InputFileLocationClass, offset int64) ([]byte, error) {
-	if wait := w.cooldown(); wait != nil {
-		return nil, wait
+func (w *worker) fetch(ctx context.Context, rpc *tg.Client, limit *window, location tg.InputFileLocationClass, offset int64, timeout time.Duration) ([]byte, error) {
+	if err := limit.acquire(ctx); err != nil {
+		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	started := time.Now()
+	var err error
+	defer func() {
+		var wait *floodError
+		limit.release(started, errors.As(err, &wait), err == nil)
+	}()
+	if wait := w.cooldown(); wait != nil {
+		started = time.Time{} // never sent, so it says nothing about the limit
+		err = wait
+		return nil, err
+	}
+	// Waiting behind other transfers is not a slow request, so the clock starts here.
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	select {
-	case w.slots <- struct{}{}:
-		defer func() { <-w.slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if wait := w.cooldown(); wait != nil {
-		return nil, wait
-	}
 	result, err := rpc.UploadGetFile(ctx, &tg.UploadGetFileRequest{Location: location, Offset: offset, Limit: chunkSize})
 	if err != nil {
-		return nil, w.recordFlood(err)
+		err = w.recordFlood(err)
+		return nil, err
 	}
 	file, ok := result.(*tg.UploadFile)
 	if !ok {
 		return nil, errors.New("unsupported Telegram download response")
 	}
 	return file.Bytes, nil
+}
+
+// fetchStream retries a chunk in place: media servers often drop connections, and a
+// failed chunk would end the viewer's response.
+func (w *worker) fetchStream(ctx context.Context, fetch chunkFetch, offset int64) ([]byte, error) {
+	for attempt := 1; ; attempt++ {
+		if err := w.waitCooldown(ctx, streamCooldown); err != nil {
+			return nil, err
+		}
+		data, err := fetch(ctx, offset)
+		if err == nil || ctx.Err() != nil || permanent(err) || attempt >= partAttempts {
+			return data, err
+		}
+		if err := pause(ctx, retryDelay(attempt)); err != nil {
+			return nil, err
+		}
+	}
 }
 
 type chunkResult struct {
@@ -344,14 +366,15 @@ func rangeChunks(ctx context.Context, start, end int64, fetch func(context.Conte
 		defer close(results)
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		const window = 4
-		var pending [window]chan chunkResult
+		var pending [requestsPerStream]chan chunkResult
+		// Look further ahead only for viewers who take data faster than it arrives.
+		ahead := int64(4)
 		last := end / chunkSize
 		next := start / chunkSize
 		for current := next; current <= last; current++ {
-			for next <= last && next-current < window {
+			for next <= last && next-current < ahead {
 				ready := make(chan chunkResult, 1)
-				pending[next%window] = ready
+				pending[next%requestsPerStream] = ready
 				offset := next * chunkSize
 				go func() {
 					data, err := fetch(ctx, offset)
@@ -369,9 +392,16 @@ func rangeChunks(ctx context.Context, start, end int64, fetch func(context.Conte
 			}
 			var result chunkResult
 			select {
-			case result = <-pending[current%window]:
-			case <-ctx.Done():
-				return
+			case result = <-pending[current%requestsPerStream]:
+			default:
+				if len(results) == 0 {
+					ahead = min(ahead+1, requestsPerStream)
+				}
+				select {
+				case result = <-pending[current%requestsPerStream]:
+				case <-ctx.Done():
+					return
+				}
 			}
 			select {
 			case results <- result:
@@ -413,8 +443,8 @@ func (e *Engine) ServeRange(response http.ResponseWriter, request *http.Request,
 		return nil
 	}
 	defer w.release()
-	if wait := w.cooldown(); wait != nil {
-		rangeError(response, wait)
+	if err := w.waitCooldown(ctx, streamCooldown); err != nil {
+		rangeError(response, err)
 		return nil
 	}
 	rpc, err := w.mediaClient(setup, media.DC)
@@ -423,8 +453,11 @@ func (e *Engine) ServeRange(response http.ResponseWriter, request *http.Request,
 		return nil
 	}
 	location := media.location()
+	fetch := func(ctx context.Context, offset int64) ([]byte, error) {
+		return w.fetch(ctx, rpc, w.streams, location, offset, 10*time.Second)
+	}
 	return serveRange(response, ctx, media, func(ctx context.Context, offset int64) ([]byte, error) {
-		return w.fetch(ctx, rpc, location, offset)
+		return w.fetchStream(ctx, fetch, offset)
 	})
 }
 

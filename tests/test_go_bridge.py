@@ -49,6 +49,25 @@ async def test_go_bridge_uses_explicit_task_lifecycle(monkeypatch):
     assert [method for method, _ in paths] == ["POST", "GET", "DELETE"]
 
 
+async def test_go_failure_reason_is_logged(monkeypatch):
+    bridge = load_bridge()
+    messages = []
+
+    def request(req):
+        if req.method == "POST":
+            return httpx.Response(202, json={"id": req.headers["X-Amaterasu-Task-ID"]})
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(200, text='data: {"status":"failed","error":"FILE_REFERENCE_EXPIRED"}\n\n')
+
+    monkeypatch.setattr(bridge, "go_client", lambda _timeout: httpx.AsyncClient(
+        base_url="http://sidecar", transport=httpx.MockTransport(request),
+    ))
+    monkeypatch.setattr(bridge.LOGGER, "warning", lambda text, *args: messages.append(text % args))
+    assert await bridge.run_task("hyperdl", {}, None) is None
+    assert len(messages) == 1 and "hyperdl task failed (FILE_REFERENCE_EXPIRED)" in messages[0]
+
+
 def test_go_bridge_keeps_unsupported_proxies_on_python():
     bridge = load_bridge()
     client = SimpleNamespace(bot_token="1:fixture", api_id=1, api_hash="hash",

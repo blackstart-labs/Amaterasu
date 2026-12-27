@@ -269,6 +269,7 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
     task_id = uuid4().hex
     task_path = f"/v1/tasks/{task_id}"
     accepted = False
+    started, total = monotonic(), 0
     try:
         async with go_client(3600 if nonrepeatable else 30) as sidecar:
             try:
@@ -295,8 +296,14 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                             event = loads(line[6:])
                             status = event.get("status")
                             if status == "running":
-                                await progress(event["processed_bytes"], event["total_bytes"])
+                                total = event["total_bytes"]
+                                await progress(event["processed_bytes"], total)
                             elif status == "complete":
+                                elapsed = max(monotonic() - started, 0.001)
+                                LOGGER.info(
+                                    "Go %s finished: bytes=%s elapsed=%.2fs speed=%.2fMiB/s",
+                                    task, total, elapsed, total / elapsed / 1024**2,
+                                )
                                 return event["result"]
                             elif status == "cooldown":
                                 raise GoFloodWait(event["retry_after"], event["source"])
@@ -304,7 +311,10 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                                 LOGGER.warning("Go %s task rejected; using the Python path", task)
                                 return None
                             elif status == "failed":
-                                LOGGER.warning("Go %s task failed; using the Python path", task)
+                                LOGGER.warning(
+                                    "Go %s task failed (%s) after %.1fs; using the Python path",
+                                    task, event.get("error", "no reason given"), monotonic() - started,
+                                )
                                 break
             finally:
                 if accepted:
