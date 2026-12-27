@@ -18,6 +18,10 @@
 
 </div>
 
+> [!CAUTION]
+> ## 🚫 DO NOT DEPLOY ON HEROKU
+> **This project is only for VPS deployment, not for Heroku. Your Heroku account can be banned if you deploy it there.**
+
 ---
 
 ## 📑 Table of Contents
@@ -473,15 +477,14 @@ sudo iptables -w -F AMATERASU-PODMAN
 sudo iptables -w -X AMATERASU-PODMAN
 ```
 
-#### Method D: Cloud Platforms (Heroku / Railway / Render / CapRover)
+#### Method D: CapRover on a Linux VPS
 
-1. **Fork** this repository to your GitHub account.
-2. **Connect** your PaaS dashboard to the forked repo.
-3. **Set environment variables** matching the mandatory config variables (`BOT_TOKEN`, `OWNER_ID`, `TELEGRAM_API`, `TELEGRAM_HASH`, `DATABASE_URL`).
-4. **Deploy** — the `Dockerfile` and `captain-definition` handle everything automatically.
+1. **Create an app** in CapRover on your Linux VPS.
+2. **Set the required environment variables** for the app (`BOT_TOKEN`, `OWNER_ID`, `TELEGRAM_API`, `TELEGRAM_HASH`, `DATABASE_URL`).
+3. **Deploy the repository** to the app using the included `captain-definition` and `Dockerfile`.
 
 > [!WARNING]
-> Most free-tier PaaS platforms have ephemeral storage. Files will be lost on restart. Use MongoDB-backed config (the default) and cloud storage (GDrive/Rclone) instead of local paths.
+> Use persistent storage for local files you need to keep across redeployments. Use MongoDB for configuration and GDrive or Rclone for remote storage.
 
 ---
 
