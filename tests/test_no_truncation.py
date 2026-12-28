@@ -159,3 +159,27 @@ def test_status_pages_hold_every_task_once():
     assert [task for page in pages for task in page] == tasks
     assert all(sum(450 + len(t.name()) for t in page) <= 3600 for page in pages)
     assert len(_status_pages(tasks[:1] * 25, 5)) == 5 and _status_pages([], 5) == [[]]
+
+LONG = "Some Very Long Anime Series Title Season 2 - S02E09 - The Episode With A Long Name 1080p WEB-DL x265"
+
+
+@pytest.mark.parametrize(
+    ("name", "caption", "expected"),
+    [
+        (LONG[:60] + ".mkv", LONG + ".mkv", LONG + ".mkv"),
+        (LONG[:60] + ".mkv", "File: " + LONG + ".mkv | 500 MB\nMore text", LONG + ".mkv"),
+        (LONG[:60] + ".mkv", LONG, LONG + ".mkv"),
+        (LONG[:53] + "~1a2b3c.mkv", LONG + ".mkv", LONG + ".mkv"),
+        (LONG[:56] + ".mkv.001", LONG + ".mkv.001", LONG + ".mkv.001"),
+        # Nothing to recover, or the caption is about something else.
+        (LONG[:60] + ".mkv", None, LONG[:60] + ".mkv"),
+        (LONG[:60] + ".mkv", "A different caption", LONG[:60] + ".mkv"),
+        ("Short.mkv", "Short.mkv is a nice file.mkv", "Short.mkv"),
+        (LONG + ".mkv", LONG + ".mkv - join us.mkv", LONG + ".mkv"),
+        (LONG[:52] + " 720p.mkv", LONG[:52] + " 1080p.mkv", LONG[:52] + " 720p.mkv"),
+    ],
+)
+def test_long_names_cut_by_telegram_come_back_from_the_caption(name, caption, expected):
+    from bot.helper.telegram_helper.tg_utils import full_media_name
+
+    assert full_media_name(name, caption) == expected

@@ -7,8 +7,10 @@ from asyncio import (
     create_subprocess_exec,
     create_task,
     current_task,
+    gather,
     shield,
     sleep,
+    timeout,
     to_thread,
     wait_for,
 )
@@ -2530,6 +2532,8 @@ _filetolink_active_streams = {}
 _filetolink_cache_metrics = {"files": 0, "bytes": 0, "sampled_at": 0.0}
 _stream_client_health = {}
 _track_probe_cache = OrderedDict()
+_track_probes = {}  # running probes, shared by simultaneous requests
+_background_tasks = set()
 _poster_cache = OrderedDict()
 _subtitle_cache = OrderedDict()
 _link_record_cache = {}
@@ -2603,6 +2607,7 @@ def _day_cache_control(record) -> str:
 _TRACK_CACHE_LIMIT = 128
 _POSTER_CACHE_LIMIT = 64
 _POSTER_MAX_BYTES = 2 * 1024 * 1024
+_HD_COVER_MAX_BYTES = 8 * 1024 * 1024
 _POSTER_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _COMPANION_SUBTITLE_MAX_BYTES = 8 * 1024 * 1024
 _SUBTITLE_CACHE_LIMIT = 48
@@ -3203,7 +3208,10 @@ def _decode_stream_route_token(token: str) -> tuple[int, int]:
 def _resolve_filename(message, media, message_id: int) -> str:
     filename = getattr(media, "file_name", None)
     if filename:
-        return filename.decode("utf-8", errors="replace") if isinstance(filename, bytes) else str(filename)
+        from bot.helper.telegram_helper.tg_utils import full_media_name
+
+        filename = filename.decode("utf-8", errors="replace") if isinstance(filename, bytes) else str(filename)
+        return full_media_name(filename, getattr(message, "caption", None))
 
     media_type = get_media_type(message)
     ext_map = {
@@ -3475,7 +3483,7 @@ async def _probe_media_tracks(source: str, cache_key: tuple) -> dict:
         _track_probe_cache.move_to_end(cache_key)
         return cached
 
-    empty = {"audio": [], "subtitle": [], "video": None, "duration": 0, "bitrate": 0}
+    empty = {"audio": [], "subtitle": [], "video": None, "cover": None, "duration": 0, "bitrate": 0}
     try:
         process = await create_subprocess_exec(
             _FFPROBE_BIN,
@@ -3521,6 +3529,8 @@ async def _probe_media_tracks(source: str, cache_key: tuple) -> dict:
     audio = []
     subtitles = []
     video = None
+    cover = None
+    cover_width = 320  # Telegram's own thumbnail is already this wide
     subtitle_index = 0
     unsupported_subtitle_codecs = {
         "dvd_subtitle",
@@ -3539,11 +3549,11 @@ async def _probe_media_tracks(source: str, cache_key: tuple) -> dict:
             if codec in unsupported_subtitle_codecs:
                 continue
             subtitles.append({"index": index, "title": _track_title(stream, index), "codec": codec})
-        elif (
-            kind == "video"
-            and video is None
-            and not (stream.get("disposition") or {}).get("attached_pic")
-        ):
+        elif kind == "video" and (stream.get("disposition") or {}).get("attached_pic"):
+            width = int(stream.get("width") or 0)
+            if codec in {"mjpeg", "png"} and width > cover_width:
+                cover, cover_width = stream.get("index", 0), width
+        elif kind == "video" and video is None:
             video = {"index": stream.get("index", 0), "codec": codec, "mse": _mse_type(stream)}
 
     if video and not audio:
@@ -3555,7 +3565,7 @@ async def _probe_media_tracks(source: str, cache_key: tuple) -> dict:
     except ValueError:
         duration = bitrate = 0
     result = {
-        "audio": audio, "subtitle": subtitles, "video": video,
+        "audio": audio, "subtitle": subtitles, "video": video, "cover": cover,
         "duration": duration, "bitrate": bitrate,
     }
     if streams:
@@ -3570,9 +3580,58 @@ async def _token_tracks(request: Request, token: str) -> dict:
     client_id, _, message = await get_message_with_stream_client(chat_id, message_id)
     _release_stream_load(client_id)  # the loopback request takes its own slot
     unique_id = str(getattr(get_media(message), "file_unique_id", "") or "")
-    return await _probe_media_tracks(
-        _loopback_stream_url(request, token),
-        (str(chat_id), int(message_id), unique_id),
+    key = (str(chat_id), int(message_id), unique_id)
+    probe = _track_probes.get(key)
+    if probe is None:
+        probe = create_task(_probe_media_tracks(_loopback_stream_url(request, token), key))
+        _track_probes[key] = probe
+        probe.add_done_callback(lambda _: _track_probes.pop(key, None))
+    return await shield(probe)
+
+
+async def _embedded_cover(request: Request, token: str) -> bytes | None:
+    """The HD picture stored inside the video file, if it has one."""
+    index = (await _token_tracks(request, token))["cover"]
+    if index is None:
+        return None
+    image = bytearray()
+    with suppress(OSError, TimeoutError):
+        async with timeout(15), aclosing(_stream_ffmpeg(
+            "-analyzeduration", "1000000", *_FFMPEG_INPUT, "-i", _loopback_stream_url(request, token),
+            "-map", f"0:{index}", "-c", "copy", "-flush_packets", "1", "-f", "image2pipe",
+        )) as output:
+            async for chunk in output:
+                image += chunk
+                if len(image) > _HD_COVER_MAX_BYTES:
+                    return None
+                # ffmpeg would now read on to the end of the file, so stop at the JPEG or PNG trailer.
+                if image.endswith((b"\xff\xd9", b"IEND\xaeB`\x82")):
+                    break
+    return bytes(image) or None
+
+
+async def _warm_stream(chat_id, message_id: int) -> None:
+    """While the watch page loads, connect the bots the player is about to use and
+    cache the parts of the file it opens with."""
+    from bot.helper.ext_utils.go_bridge import go_enabled, stream_range
+
+    if not go_enabled():
+        return
+
+    async def warm(position, client_id, client):
+        message = await _cached_message(client_id, client, chat_id, message_id)
+        media = get_media(message)
+        size = int(getattr(media, "file_size", 0) or 0)
+        start = (0, max(size - 1 - CHUNK_SIZE, 0), min(2 * CHUNK_SIZE, size - 1))[position]
+        async with aclosing(
+            stream_range(client, media.file_id, size, start, min(start + CHUNK_SIZE, size - 1))
+        ) as chunks:
+            async for _ in chunks:
+                pass
+
+    await gather(
+        *(warm(position, *choice) for position, choice in enumerate(_stream_client_choices()[:3])),
+        return_exceptions=True,
     )
 
 
@@ -3985,19 +4044,26 @@ async def remux_media(
 
 
 @app.get("/poster/{token}")
-async def media_poster(token: str, request: Request):
+async def media_poster(token: str, request: Request, hd: bool = False):
     chat_id, message_id = _decode_stream_route_token(token)
     record = await _require_live_link(chat_id, message_id)
+    source_message = (chat_id, message_id)
     cover = (record or {}).get("poster") or {}
     if str(cover.get("url") or "").startswith(("http://", "https://")):
         return RedirectResponse(cover["url"], status_code=302)
     if cover.get("chat_id") and cover.get("message_id"):
         chat_id, message_id = int(cover["chat_id"]), int(cover["message_id"])
     # Keyed by the source message: a re-made link can change its cover (-t).
-    cache_key = (token, chat_id, message_id)
+    cache_key = (token, chat_id, message_id, hd)
     cached = _poster_cache.get(cache_key)
     if cached is not None:
         _poster_cache.move_to_end(cache_key)
+    elif hd and source_message == (chat_id, message_id) and (
+        cached := await _embedded_cover(request, token)
+    ):
+        _bounded_bytes_cache_put(
+            _poster_cache, cache_key, cached, _POSTER_CACHE_LIMIT, _POSTER_CACHE_MAX_BYTES
+        )
     else:
         client_id, client, message = await get_message_with_stream_client(
             chat_id,
@@ -4008,6 +4074,8 @@ async def media_poster(token: str, request: Request):
             target = None
             if get_media_type(message) == "photo":
                 target = media
+            elif hd_cover := getattr(media, "video_cover", None):
+                target = hd_cover
             else:
                 thumbnails = getattr(media, "thumbs", None) or []
                 if thumbnails:
@@ -4057,7 +4125,8 @@ async def media_poster(token: str, request: Request):
     }
     if request.headers.get("If-None-Match") == etag:
         return Response(status_code=304, headers=headers)
-    return Response(cached, media_type="image/jpeg", headers=headers)
+    media_type = "image/png" if cached.startswith(b"\x89PNG") else "image/jpeg"
+    return Response(cached, media_type=media_type, headers=headers)
 
 
 @app.get("/subtitle/{token}.vtt")
@@ -4357,6 +4426,10 @@ async def watch_media(chat_id: str, message_id: int, request: Request, filename:
             else ""
         )
         LOGGER.info(f"Watch page: {filename} | client={client_id} | type={file_type} | size={readable_size}")
+        if file_type == "video":
+            warming = create_task(_warm_stream(chat_id, message_id))
+            _background_tasks.add(warming)
+            warming.add_done_callback(_background_tasks.discard)
         subtitles = await _find_companion_subtitles(client, chat_id, message_id) if file_type == "video" else []
         poster_url = f"/poster/{secure_hash}" if route_token and file_type == "video" else ""
         tracks_url = f"/api/tracks/{secure_hash}" if route_token and file_type == "video" else ""

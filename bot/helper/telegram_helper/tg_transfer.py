@@ -241,11 +241,18 @@ class HypertgTransfer:
     def _pick_client(self, user_only=None):
         candidates = [
             key for key in self.clients
-            if user_only is None or (key < 0 if user_only else key > 0)
+            if user_only is None or (key < 0) == user_only
         ]
         if not candidates:
             raise RuntimeError("No active HyperTG helper clients")
         now = monotonic()
+
+        def latency(client_id):
+            # Upload speed falls with distance. The main bot (key 0) also serves commands,
+            # so it only takes files when it is at least twice as close as the helpers.
+            seconds = getattr(self.clients[client_id], "_amaterasu_latency", 1)
+            return seconds if client_id else 2 * seconds
+
         return min(
             candidates,
             key=lambda client_id: (
@@ -256,6 +263,7 @@ class HypertgTransfer:
                     getattr(getattr(self.clients[client_id], "_amaterasu_upload_pacer", None), "flood_until", 0) - now,
                 ),
                 self.work_loads.get(client_id, 0),
+                latency(client_id),
             ),
         )
 

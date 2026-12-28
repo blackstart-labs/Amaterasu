@@ -384,6 +384,25 @@ async def _call_progress(client, progress, progress_args, current, total):
         )
 
 
+async def measure_latency(client):
+    """Remember the round trip to the account's data centre; uploads pick the nearest bot."""
+    from pyrogram.raw.functions import Ping
+
+    try:
+        trips = []
+        for _ in range(3):
+            started = monotonic()
+            await client.session.send(Ping(ping_id=0), timeout=3)
+            trips.append(monotonic() - started)
+        client._amaterasu_latency = min(trips)
+        LOGGER.info(
+            "Telegram latency: %s | dc=%s | %.0f ms",
+            client.name, await client.storage.dc_id(), min(trips) * 1000,
+        )
+    except Exception as error:
+        LOGGER.debug("Telegram latency check failed: %s", type(error).__name__)
+
+
 class WzgramClient(Client):
     """WZGram implementation behind Amaterasu's framework-neutral boundary."""
 
@@ -948,6 +967,7 @@ class TgClient:
             LOGGER.info(f"Helper Bot [@{hbot.me.username}] Started!")
             cls.helper_bots[no], cls.helper_loads[no] = hbot, 0
             cls.helper_bot_clients[b_token] = hbot
+            await measure_latency(hbot)
         except FloodWait as e:
             LOGGER.warning(
                 f"Helper Bot{no} FloodWait: Retrying in {e.value}s..."
@@ -969,6 +989,7 @@ class TgClient:
             LOGGER.info(f"Helper Bot [@{hbot.me.username}] Started!")
             cls.helper_bots[no], cls.helper_loads[no] = hbot, 0
             cls.helper_bot_clients[b_token] = hbot
+            await measure_latency(hbot)
         except FloodWait as e:
             LOGGER.warning(
                 f"Helper Bot{no} FloodWait: Retrying in {e.value}s (non-blocking)..."
@@ -1097,6 +1118,7 @@ class TgClient:
                     f"sleeping {e.value}s before retry..."
                 )
                 await sleep(e.value)
+        await measure_latency(cls.bot)
         cls.BNAME = cls.bot.me.username
         cls.ID = Config.BOT_TOKEN.split(":", 1)[0]
         # Phase 4.8 — detect Telegram Premium on the bot account. Bots

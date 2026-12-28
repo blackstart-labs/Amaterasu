@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +34,8 @@ const (
 	fileConnRequests  = 4
 	requestsPerSource = 8
 	requestsPerStream = 8
-	uploadPoolSize    = 16 // as many parts in flight as WZGram
+	maxWorkers        = 32
+	uploadPoolSize    = 32 // parts in flight set the speed to a far data centre; floods shrink it
 )
 
 type Credentials struct {
@@ -80,6 +83,8 @@ type worker struct {
 	floodUntil atomic.Int64
 	lastUsed   atomic.Int64
 	active     atomic.Int64
+	floods     atomic.Int64 // upload parts refused by a flood wait
+	retries    atomic.Int64 // upload parts resent after a failure
 }
 
 type Engine struct {
@@ -88,6 +93,7 @@ type Engine struct {
 	mu         sync.Mutex
 	workers    map[Credentials]*worker
 	registered map[string]Credentials
+	chunks     *chunkCache
 	tune       func(*telegram.Options) // lets tests use a local server
 }
 
@@ -104,6 +110,20 @@ func (e *Engine) Register(cfg config.Registration) {
 	e.mu.Unlock()
 }
 
+// Warm logs the registered bots in one by one, so no viewer has to wait for it.
+func (e *Engine) Warm() {
+	e.mu.Lock()
+	bots := slices.Collect(maps.Values(e.registered))
+	e.mu.Unlock()
+	for _, bot := range bots[:min(len(bots), maxWorkers)] {
+		ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
+		if w, err := e.getWorker(ctx, bot); err == nil {
+			w.release()
+		}
+		cancel()
+	}
+}
+
 func (e *Engine) ForBot(id string) (Credentials, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -112,7 +132,7 @@ func (e *Engine) ForBot(id string) (Credentials, bool) {
 }
 
 func New(ctx context.Context) *Engine {
-	return &Engine{ctx: ctx, started: time.Now(), workers: make(map[Credentials]*worker)}
+	return &Engine{ctx: ctx, started: time.Now(), workers: make(map[Credentials]*worker), chunks: newChunkCache(ctx)}
 }
 
 func (w *worker) release() {
@@ -146,7 +166,7 @@ func (e *Engine) getWorker(ctx context.Context, auth Credentials) (*worker, erro
 			e.mu.Unlock()
 			return nil, err
 		}
-		if len(e.workers) >= 32 {
+		if len(e.workers) >= maxWorkers {
 			var oldest *worker
 			var key Credentials
 			for candidate, cached := range e.workers {
@@ -437,27 +457,38 @@ func (e *Engine) ServeRange(response http.ResponseWriter, request *http.Request,
 	defer cancel()
 	setup, stopSetup := context.WithTimeout(ctx, 12*time.Second)
 	defer stopSetup()
-	w, err := e.getWorker(setup, media.Credentials)
-	if err != nil {
-		http.Error(response, "Telegram worker unavailable", http.StatusServiceUnavailable)
-		return nil
-	}
-	defer w.release()
-	if err := w.waitCooldown(ctx, streamCooldown); err != nil {
-		rangeError(response, err)
-		return nil
-	}
-	rpc, err := w.mediaClient(setup, media.DC)
-	if err != nil {
-		rangeError(response, err)
-		return nil
-	}
+	var w *worker
+	var rpc *tg.Client
+	connect := sync.OnceValue(func() (err error) {
+		if w, err = e.getWorker(setup, media.Credentials); err == nil {
+			rpc, err = w.mediaClient(setup, media.DC)
+		}
+		return err
+	})
+	go connect() // cached chunks need not wait for it
+	defer func() {
+		cancel()
+		_ = connect()
+		if w != nil {
+			w.release()
+		}
+	}()
 	location := media.location()
 	fetch := func(ctx context.Context, offset int64) ([]byte, error) {
 		return w.fetch(ctx, rpc, w.streams, location, offset, 10*time.Second)
 	}
 	return serveRange(response, ctx, media, func(ctx context.Context, offset int64) ([]byte, error) {
-		return w.fetchStream(ctx, fetch, offset)
+		key := chunkKey{media.DC, media.Kind, media.ID, media.Thumb, offset}
+		return e.chunks.get(ctx, key, func(ctx context.Context) ([]byte, error) {
+			if err := connect(); err != nil {
+				return nil, err
+			}
+			data, err := w.fetchStream(ctx, fetch, offset)
+			if err == nil && int64(len(data)) < min(chunkSize, media.Size-offset) {
+				err = io.ErrUnexpectedEOF
+			}
+			return data, err
+		})
 	})
 }
 

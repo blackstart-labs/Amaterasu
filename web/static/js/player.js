@@ -1067,6 +1067,13 @@ function initAmaterasuPlayer() {
       });
     }
 
+    /** Swap Telegram's small thumbnail for the file's own cover once it is ready. */
+    function showHdPoster(url) {
+      const image = new Image();
+      image.onload = () => { if (video.tagName === "VIDEO") video.poster = url; };
+      image.src = url;
+    }
+
     async function loadTrackInfo() {
       if (!TRACKS_URL) {
         buildAudioTracks();
@@ -1079,6 +1086,7 @@ function initAmaterasuPlayer() {
           const discovered = await response.json();
           trackInfo.video = discovered?.video || null;
           trackInfo.duration = Number(discovered?.duration) || 0;
+          if (Number.isInteger(discovered?.cover) && video.poster) showHdPoster(`${video.poster}?hd=1`);
           for (const kind of ["audio", "subtitle"]) {
             if (Array.isArray(discovered?.[kind]) && discovered[kind].length) trackInfo[kind] = discovered[kind];
           }

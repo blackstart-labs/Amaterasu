@@ -157,6 +157,21 @@ func TestTransfersSurviveDropsAndFloods(t *testing.T) {
 	f.stream(t, e, chunkSize+77)
 }
 
+func TestStreamsShareChunksAcrossBots(t *testing.T) {
+	f := &fakeTelegram{data: testPayload(3 * chunkSize)}
+	e := f.engine(t)
+	f.stream(t, e, 0)
+	f.dropEvery = 1 // Telegram answers nothing from here on
+	media := f.media("2:b")
+	response := httptest.NewRecorder()
+	if err := e.ServeRange(response, httptest.NewRequest(http.MethodGet, "/", nil), media); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(response.Body.Bytes(), f.data) {
+		t.Fatalf("second bot did not reuse the chunks: status %d", response.Code)
+	}
+}
+
 func TestWindowHalvesOncePerFloodAndRecovers(t *testing.T) {
 	w := newWindow(8)
 	started := time.Now()

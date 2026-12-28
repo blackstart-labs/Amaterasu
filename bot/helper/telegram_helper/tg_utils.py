@@ -1,6 +1,8 @@
 from asyncio import gather
 from contextlib import suppress
+from re import sub
 from time import time
+from unicodedata import normalize
 from uuid import uuid4
 
 from pyrogram.errors import ChannelInvalid, PeerIdInvalid, RPCError, UserNotParticipant
@@ -184,6 +186,31 @@ def get_media(message):
         if media := getattr(message, media_type, None):
             return media
     return None
+
+
+def full_media_name(name, caption):
+    """Undo Telegram's file name cut: names stop at about 64 characters, but the
+    caption of a leeched file usually still has all of it."""
+    if len(name) < 58 or not caption:
+        return name
+    for line in str(caption).replace("/", "_").splitlines():
+        for text in (line.strip(), normalize("NFKC", line).strip()):  # leech fonts use lookalike letters
+            kept = next((n for n in range(len(name), 39, -1) if name[:n] in text), 0)
+            if not kept:
+                continue
+            # The uploader adds "~1a2b3c" to a cut name that is already taken.
+            tail = sub(r"^~[0-9a-f]{6}(?=\.)", "", name[kept:])
+            found = text[text.index(name[:kept]) :]
+            end = found.rfind(tail, kept) if tail else -1
+            if end >= 0:
+                found = found[: end + len(tail)]
+            elif tail.startswith(".") and text.startswith(name[:kept]):
+                found += tail  # a caption without the extension
+            else:
+                continue
+            if len(found.encode()) <= 255:
+                return found
+    return name
 
 
 def get_media_type(message):

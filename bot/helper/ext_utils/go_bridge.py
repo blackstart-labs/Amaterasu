@@ -129,7 +129,8 @@ def media_request(client, file_id, size, start, end):
 def go_client(read_timeout=15):
     socket = getenv("AMATERASU_GO_SOCKET", "/tmp/amaterasu_go.sock")
     return AsyncClient(
-        transport=AsyncHTTPTransport(uds=socket),
+        # Plain HTTP on a local socket: building TLS state would block the event loop every request.
+        transport=AsyncHTTPTransport(uds=socket, verify=False),
         base_url="http://amaterasu-go",
         timeout=Timeout(read_timeout, connect=1),
     )
@@ -418,6 +419,11 @@ async def upload_parts(client, filename, progress):
         record_go_flood(client, wait.seconds)
         return None
     if result is not None:
+        if result.get("floods") or result.get("retries"):
+            LOGGER.info(
+                "Go hyperul was slowed by Telegram: flood waits=%s resent parts=%s parts in flight=%s",
+                result.get("floods"), result.get("retries"), result.get("window"),
+            )
         fields = {key: result[key] for key in ("id", "parts", "name")}
         if "md5_checksum" in result:
             return InputFile(**fields, md5_checksum=result["md5_checksum"])

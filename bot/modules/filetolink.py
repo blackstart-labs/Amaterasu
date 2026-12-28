@@ -50,6 +50,7 @@ from web.security import make_route_token, verify_route_token
 # Phase 2.12 — import canonical media helpers from tg_utils (deduplication)
 from bot.helper.telegram_helper.tg_utils import (
     MEDIA_TYPES,
+    full_media_name,
     get_media,
     get_media_type,
 )
@@ -59,7 +60,8 @@ def get_filename(message, media=None):
     media = media or get_media(message)
     filename = getattr(media, "file_name", None) if media else None
     if filename:
-        return filename.decode("utf-8", errors="replace") if isinstance(filename, bytes) else str(filename)
+        filename = filename.decode("utf-8", errors="replace") if isinstance(filename, bytes) else str(filename)
+        return full_media_name(filename, getattr(message, "caption", None))
 
     media_type = get_media_type(message)
     ext_map = {

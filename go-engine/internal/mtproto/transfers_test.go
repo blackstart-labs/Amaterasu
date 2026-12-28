@@ -184,6 +184,9 @@ func TestUploadResendsOnlyFailedParts(t *testing.T) {
 	if big, ok := file.(*tg.InputFileBig); !ok || big.Parts != 24 || saved.Load() != 24 {
 		t.Fatalf("upload is incomplete: %#v, %d parts saved", file, saved.Load())
 	}
+	if w.retries.Load() != calls.Load()-24 || w.floods.Load() != 0 {
+		t.Fatalf("counted %d retries and %d floods in %d calls", w.retries.Load(), w.floods.Load(), calls.Load())
+	}
 }
 
 func TestUploadStopsOnPermanentErrorAndLongFlood(t *testing.T) {

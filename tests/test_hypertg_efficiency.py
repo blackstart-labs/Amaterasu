@@ -35,7 +35,7 @@ def _load_scheduling_class(relative_path, name, methods, module):
 
 hyperul_utils = ModuleType("hypertg_upload_scheduling")
 hyperul_utils.__dict__.update(
-    HypertgTransfer=tg_transfer.HypertgTransfer, Config=Config,
+    HypertgTransfer=tg_transfer.HypertgTransfer, Config=Config, TgClient=TgClient,
     Semaphore=asyncio.Semaphore, Lock=asyncio.Lock, sleep=asyncio.sleep,
     monotonic=monotonic, time=time.time, ospath=os.path,
     LOGGER=logging.getLogger(__name__), FloodWait=FloodWait, FloodPremiumWait=FloodWait,
@@ -173,6 +173,35 @@ def test_helper_selection_prefers_healthy_accounts_without_crossing_account_type
     uploader.clients[1]._amaterasu_upload_pacer = SimpleNamespace(flood_until=monotonic() + 60)
     assert uploader._pick_client(user_only=False) == 2
     assert uploader._pick_client(user_only=True) == -1
+
+
+def test_uploads_prefer_the_nearest_bot_and_spare_the_main_one():
+    uploader = object.__new__(HypertgUpload)
+    uploader.clients = {
+        1: SimpleNamespace(_amaterasu_latency=0.17), 2: SimpleNamespace(_amaterasu_latency=0.09),
+        0: SimpleNamespace(_amaterasu_latency=0.05), -1: SimpleNamespace(_amaterasu_latency=0.01),
+    }
+    uploader.work_loads = {}
+    assert uploader._pick_client(user_only=False) == 2
+    uploader.clients[0]._amaterasu_latency = 0.02
+    assert uploader._pick_client(user_only=False) == 0
+    uploader.work_loads = {0: 1}
+    assert uploader._pick_client(user_only=False) == 2
+    assert uploader._pick_client(user_only=True) == -1
+
+
+@pytest.mark.asyncio
+async def test_latency_check_keeps_the_best_round_trip_and_never_blocks_startup():
+    from bot.core.tg_client import measure_latency
+
+    session = SimpleNamespace(send=AsyncMock())
+    client = SimpleNamespace(session=session, name="bot", storage=SimpleNamespace(dc_id=AsyncMock(return_value=4)))
+    await measure_latency(client)
+    assert client._amaterasu_latency >= 0 and session.send.await_count == 3
+    session.send.side_effect = TimeoutError
+    broken = SimpleNamespace(session=session)
+    await measure_latency(broken)
+    assert not hasattr(broken, "_amaterasu_latency")
 
 
 @pytest.mark.asyncio

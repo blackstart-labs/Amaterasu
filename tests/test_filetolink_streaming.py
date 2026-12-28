@@ -595,7 +595,7 @@ async def test_track_probe_reads_by_url_without_caching_failure(complete):
                 return b"{}", b"unreadable"
             return (
                 b'{"format":{"duration":"61.5","bit_rate":"8000"},"streams":['
-                b'{"index":0,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},'
+                b'{"index":0,"codec_type":"video","codec_name":"mjpeg","width":1280,"disposition":{"attached_pic":1}},'
                 b'{"index":1,"codec_type":"video","codec_name":"h264","profile":"High","level":41},'
                 b'{"codec_type":"audio","codec_name":"ac3"},'
                 b'{"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},'
@@ -619,11 +619,37 @@ async def test_track_probe_reads_by_url_without_caching_failure(complete):
                 "codec": "h264",
                 "mse": 'video/mp4; codecs="avc1.640029,mp4a.40.2"',
             },
+            "cover": 0,
             "duration": 61.5,
             "bitrate": 8000,
         }
     else:
-        assert result == {"audio": [], "subtitle": [], "video": None, "duration": 0, "bitrate": 0}
+        assert result == {"audio": [], "subtitle": [], "video": None, "cover": None, "duration": 0, "bitrate": 0}
+
+
+@pytest.mark.asyncio
+async def test_embedded_cover_stops_reading_once_the_picture_is_complete():
+    from contextlib import aclosing
+
+    read = []
+
+    async def ffmpeg(*_args):
+        for chunk in (b"\xff\xd8pic", b"ture\xff\xd9", b"rest of the file"):
+            read.append(chunk)
+            yield chunk
+
+    async def tracks(_request, token):
+        return {"cover": 5 if token == "with" else None}
+
+    namespace = {
+        "Request": object, "aclosing": aclosing, "suppress": suppress, "timeout": asyncio.timeout,
+        "_FFMPEG_INPUT": (), "_HD_COVER_MAX_BYTES": 1000, "_loopback_stream_url": lambda *_: "url",
+        "_stream_ffmpeg": ffmpeg, "_token_tracks": tracks,
+    }
+    load_functions({"_embedded_cover"}, namespace)
+    assert await namespace["_embedded_cover"](None, "with") == b"\xff\xd8picture\xff\xd9"
+    assert len(read) == 2
+    assert await namespace["_embedded_cover"](None, "without") is None
 
 
 @pytest.mark.asyncio

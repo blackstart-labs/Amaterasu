@@ -73,6 +73,7 @@ func main() {
 			}
 		}
 		e.Register(cfg)
+		go e.Warm()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v1/stream", e.Stream)

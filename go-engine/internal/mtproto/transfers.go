@@ -152,6 +152,7 @@ func (w *worker) retryParts(next tg.Invoker) telegram.InvokeFunc {
 				return err
 			}
 			if flooded {
+				w.floods.Add(1)
 				if floods++; floods >= partFloods {
 					return err
 				}
@@ -160,6 +161,7 @@ func (w *worker) retryParts(next tg.Invoker) telegram.InvokeFunc {
 			if failures++; failures >= partAttempts {
 				return err
 			}
+			w.retries.Add(1)
 			if err := pause(ctx, retryDelay(failures)); err != nil {
 				return err
 			}
@@ -421,19 +423,25 @@ func (e *Engine) Upload(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	updates.total.Store(info.Size())
 	go updates.keepAlive(ctx)
+	floods, retries := worker.floods.Load(), worker.retries.Load()
 	file, err := worker.client.Uploader().WithPartSize(512*1024).
 		WithProgress(updates).FromPath(ctx, req.Path)
 	if err != nil {
 		updates.finish(nil, err)
 		return
 	}
+	result := map[string]any{
+		"floods": worker.floods.Load() - floods, "retries": worker.retries.Load() - retries,
+		"window": worker.uploads.size(),
+	}
 	switch uploaded := file.(type) {
 	case *tg.InputFileBig:
-		updates.finish(map[string]any{"id": uploaded.ID, "parts": uploaded.Parts, "name": uploaded.Name}, nil)
+		result["id"], result["parts"], result["name"] = uploaded.ID, uploaded.Parts, uploaded.Name
+		updates.finish(result, nil)
 	case *tg.InputFile:
-		updates.finish(map[string]any{
-			"id": uploaded.ID, "parts": uploaded.Parts, "name": uploaded.Name, "md5_checksum": uploaded.MD5Checksum,
-		}, nil)
+		result["id"], result["parts"], result["name"] = uploaded.ID, uploaded.Parts, uploaded.Name
+		result["md5_checksum"] = uploaded.MD5Checksum
+		updates.finish(result, nil)
 	default:
 		updates.finish(nil, errors.New("unsupported upload result"))
 	}

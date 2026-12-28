@@ -6,7 +6,7 @@
   "use strict";
 
   const Source = window.MediaSource || window.ManagedMediaSource; // iPhone only has the latter.
-  const AHEAD = 40; // seconds buffered in front of the playhead
+  const AHEAD = 60; // seconds buffered in front of the playhead
   const BEHIND = 30; // seconds kept behind it
   const MAX_RETRIES = 3;
 

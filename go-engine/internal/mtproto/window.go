@@ -34,6 +34,12 @@ func (w *window) acquire(ctx context.Context) error {
 	}
 }
 
+func (w *window) size() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.limit
+}
+
 // release returns a token taken for a request sent at started.
 func (w *window) release(started time.Time, flooded, ok bool) {
 	w.mu.Lock()

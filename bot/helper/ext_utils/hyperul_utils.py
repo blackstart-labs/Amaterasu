@@ -32,6 +32,8 @@ from ..telegram_helper.tg_transfer import HypertgTransfer
 class HypertgUpload(HypertgTransfer):
     def __init__(self, obj):
         super().__init__(obj)
+        if TgClient.bot and all(client is not TgClient.bot for client in self.clients.values()):
+            self.clients[0] = TgClient.bot
         self._up_file = ""
         self._file_progress = {}
         self.last_backend = "WZGram"
