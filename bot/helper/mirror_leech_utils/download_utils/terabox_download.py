@@ -1,7 +1,8 @@
 import os
 import posixpath
 import re
-from asyncio import Lock, sleep
+from asyncio import Lock, Semaphore, gather, sleep
+from functools import partial
 from html import escape
 from secrets import token_hex
 from time import time
@@ -55,7 +56,32 @@ _sweeper_task = None
 
 def _sanitize_name(name):
     cleaned = _UNSAFE_NAME_CHARS.sub("_", str(name or "unnamed")).strip()
-    return cleaned.rstrip(". ") or "unnamed"
+    cleaned = cleaned.rstrip(". ") or "unnamed"
+    if len(cleaned.encode()) > 240:
+        # File systems allow 255 bytes; leave room for a number and ".part".
+        stem, extension = os.path.splitext(cleaned)
+        if len(extension.encode()) > 20:
+            stem, extension = cleaned, ""
+        room = 240 - len(extension.encode())
+        cleaned = stem.encode()[:room].decode(errors="ignore") + extension
+    return cleaned
+
+
+def _unique_destinations(destinations):
+    """Number the names that sanitizing or a mixed selection made identical."""
+    taken = set(destinations)
+    seen = set()
+    unique = []
+    for destination in destinations:
+        candidate = destination
+        stem, extension = os.path.splitext(destination)
+        number = 2
+        while candidate in seen or (candidate != destination and candidate in taken):
+            candidate = f"{stem} ({number}){extension}"
+            number += 1
+        seen.add(candidate)
+        unique.append(candidate)
+    return unique
 
 
 async def _reserve_link(link):
@@ -119,6 +145,7 @@ async def _download_files(
         _destination(path, listener.name, original_top, file, single)
         for file in files
     ]
+    destinations = _unique_destinations(destinations)
     try:
         await client.reserve_files(
             list(zip(destinations, (file.size for file in files), strict=True))
@@ -128,34 +155,40 @@ async def _download_files(
         return
     completed = 0
     failures = []
-    for file, destination in zip(files, destinations, strict=True):
-        if tracker.is_cancelled or listener.is_cancelled:
-            return
-        tracker.start_file()
-        try:
-            await client.download_file(
-                file,
-                destination,
-                progress_cb=tracker.on_progress,
-                cancel_event=tracker.cancel_event,
-            )
-            tracker.finish_file(file.size)
-            completed += 1
-        except TeraboxCancelled:
-            return
-        except TeraboxError as error:
-            failures.append(f"{file.name}: {error}")
-            for failed_path in (destination, destination + ".part"):
-                if not await aiopath.exists(failed_path):
-                    continue
-                try:
-                    await remove(failed_path)
-                except OSError as cleanup_error:
-                    LOGGER.warning(
-                        "Could not remove failed TeraBox artifact %s: %s",
-                        failed_path,
-                        cleanup_error,
-                    )
+    slots = Semaphore(min(max(int(Config.DIRECT_PARALLELISM), 1), 16))
+
+    async def download(file, destination):
+        nonlocal completed
+        async with slots:
+            if tracker.is_cancelled or listener.is_cancelled:
+                return
+            try:
+                await client.download_file(
+                    file,
+                    destination,
+                    progress_cb=partial(tracker.on_progress, destination),
+                    cancel_event=tracker.cancel_event,
+                )
+                tracker.finish_file(destination, file.size)
+                completed += 1
+            except TeraboxCancelled:
+                return
+            except Exception as error:
+                tracker.discard_file(destination)
+                failures.append(f"{file.name}: {error}")
+                for failed_path in (destination, destination + ".part"):
+                    if not await aiopath.exists(failed_path):
+                        continue
+                    try:
+                        await remove(failed_path)
+                    except OSError as cleanup_error:
+                        LOGGER.warning(
+                            "Could not remove failed TeraBox artifact %s: %s",
+                            failed_path,
+                            cleanup_error,
+                        )
+
+    await gather(*map(download, files, destinations))
     if tracker.is_cancelled or listener.is_cancelled:
         return
     if not completed:

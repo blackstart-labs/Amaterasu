@@ -329,7 +329,7 @@ DEFAULT_DESP = {
     "MEGA_EMAIL": "Mega.nz account email for premium.",
     "MEGA_PASSWORD": "Mega.nz account password.",
     "DIRECT_LIMIT": "Direct link download size limit in GB. 0 = unlimited.",
-    "DIRECT_PARALLELISM": "Concurrent files per multi-file direct/index task. Valid range: 1-16. Default: 4.",
+    "DIRECT_PARALLELISM": "Concurrent files per multi-file direct/index or TeraBox task. Valid range: 1-16. Default: 4.",
     "MEGA_LIMIT": "Mega download size limit in GB. 0 = unlimited.",
     "TERABOX_ENABLED": "Enable native TeraBox share and account downloads.",
     "TERABOX_LIMIT": "TeraBox download size limit in GB. 0 = unlimited.",

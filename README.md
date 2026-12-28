@@ -851,7 +851,7 @@ All limits are in **GB**. Set `0` to disable the limit.
 | Variable | Description |
 |---|---|
 | `DIRECT_LIMIT` | Max size for direct link downloads |
-| `DIRECT_PARALLELISM` | Concurrent files within a multi-file direct/index download (`1`-`16`, default `4`) |
+| `DIRECT_PARALLELISM` | Concurrent files within a multi-file direct/index or TeraBox download (`1`-`16`, default `4`) |
 | `MEGA_LIMIT` | Max size for Mega downloads |
 | `TERABOX_LIMIT` | Max size for TeraBox downloads in GB (`0` = unlimited) |
 | `TORRENT_LIMIT` | Max size for torrent downloads |
@@ -1125,9 +1125,10 @@ this setting.
 | Browse an account and mirror selected files | `/mirror tbx` | Required | Selected account items use the normal mirror destination |
 
 TeraBox tasks use Amaterasu's normal download limits, queue handoff, status, and
-cancellation flow. Downloads use resumable `.part` files, bounded retries,
-atomic finalization, response-size validation, and one direct-link refresh when
-TeraBox expires a generated URL. A stale account cookie no longer prevents a
+cancellation flow. Files of 16 MB or more use up to 8 parallel connections
+(16 per task), and several files download at once (`DIRECT_PARALLELISM`). A host
+that refuses byte ranges falls back to one resumable stream. Retries are
+bounded, sizes are validated, and expired links are refreshed automatically. A stale account cookie no longer prevents a
 public share from trying the cookie-free fallback.
 
 No downloader can guarantee access to every share. Deleted files, wrong or

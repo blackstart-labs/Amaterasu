@@ -1,6 +1,12 @@
+import ast
+import asyncio
+import os
+import re
 from asyncio import Lock
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from functools import partial
+from pathlib import Path
 from traceback import format_exception
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -2034,3 +2040,243 @@ async def test_terabox_account_dlink_rejects_untrusted_cookie_target():
         await client._account_download_url(
             terabox.TeraboxFile("private.bin", "/private.bin", "1")
         )
+
+
+_PAYLOAD = bytes(range(256)) * 4096  # 1 MiB
+
+
+@asynccontextmanager
+async def _range_server(monkeypatch, handler):
+    """Serve ``handler`` on loopback with 128 KiB segments and no real waits."""
+    from aiohttp import web
+
+    import terabox
+
+    monkeypatch.setattr(terabox, "_SEGMENT_THRESHOLD", 1)
+    monkeypatch.setattr(terabox, "_SEGMENT_MIN_SIZE", 128 * 1024)
+    monkeypatch.setattr(terabox, "_validated_download_url", lambda url, **_: url)
+    monkeypatch.setattr(terabox, "sleep", lambda _delay: asyncio.sleep(0.01))
+    app = web.Application()
+    app.router.add_get("/{name}", handler)
+    runner = web.AppRunner(app, shutdown_timeout=0.1)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    client = terabox.TeraboxClient()
+    try:
+        yield terabox, client, f"http://127.0.0.1:{port}"
+    finally:
+        await client.aclose()
+        await runner.cleanup()
+
+
+def _range_response(request, *, cut=None):
+    from aiohttp import web
+
+    requested = request.http_range
+    start, stop = requested.start or 0, requested.stop or len(_PAYLOAD)
+    return web.Response(
+        status=206,
+        body=_PAYLOAD[start : min(stop, start + cut) if cut else stop],
+        headers={"Content-Range": f"bytes {start}-{stop - 1}/{len(_PAYLOAD)}"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_terabox_parallel_download_survives_connection_limits_and_short_ranges(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("aioterabox")
+    from aiohttp import web
+
+    live = peak = served = 0
+
+    async def handler(request):
+        nonlocal live, peak, served
+        if live >= 3:
+            return web.Response(status=403)
+        live += 1
+        peak = max(peak, live)
+        served += 1
+        cut = 1000 if served in {2, 5} else None
+        try:
+            await asyncio.sleep(0.02)
+            return _range_response(request, cut=cut)
+        finally:
+            live -= 1
+
+    destination = tmp_path / "big.bin"
+    progress = []
+    async with _range_server(monkeypatch, handler) as (terabox, client, base):
+        client._refresh_file_url = AsyncMock(return_value=False)
+        await client.download_file(
+            terabox.TeraboxFile("big.bin", "/big.bin", "1", len(_PAYLOAD), url=f"{base}/a"),
+            str(destination),
+            progress_cb=lambda done, total: progress.append(done),
+            cancel_event=asyncio.Event(),
+        )
+
+    assert destination.read_bytes() == _PAYLOAD
+    assert peak == 3
+    assert progress == sorted(progress) and progress[-1] == len(_PAYLOAD)
+    assert [path.name for path in tmp_path.iterdir()] == ["big.bin"]
+
+
+@pytest.mark.asyncio
+async def test_terabox_parallel_download_refreshes_a_dead_link_once(monkeypatch, tmp_path):
+    pytest.importorskip("aioterabox")
+    from aiohttp import web
+
+    async def handler(request):
+        if request.match_info["name"] == "old":
+            return web.Response(status=403)
+        return _range_response(request)
+
+    destination = tmp_path / "big.bin"
+    async with _range_server(monkeypatch, handler) as (terabox, client, base):
+
+        async def refresh(file):
+            file.url = f"{base}/new"
+            return True
+
+        client._refresh_file_url = AsyncMock(side_effect=refresh)
+        await client.download_file(
+            terabox.TeraboxFile("big.bin", "/big.bin", "1", len(_PAYLOAD), url=f"{base}/old"),
+            str(destination),
+        )
+        client._refresh_file_url.assert_awaited_once()
+
+    assert destination.read_bytes() == _PAYLOAD
+
+
+@pytest.mark.asyncio
+async def test_terabox_uses_one_stream_when_ranges_are_ignored(monkeypatch, tmp_path):
+    pytest.importorskip("aioterabox")
+    from aiohttp import web
+
+    async def handler(_request):
+        return web.Response(body=_PAYLOAD)
+
+    destination = tmp_path / "big.bin"
+    async with _range_server(monkeypatch, handler) as (terabox, client, base):
+        await client.download_file(
+            terabox.TeraboxFile("big.bin", "/big.bin", "1", len(_PAYLOAD), url=f"{base}/a"),
+            str(destination),
+        )
+
+    assert destination.read_bytes() == _PAYLOAD
+    assert [path.name for path in tmp_path.iterdir()] == ["big.bin"]
+
+
+@pytest.mark.asyncio
+async def test_terabox_cancel_interrupts_a_stalled_download(monkeypatch, tmp_path):
+    pytest.importorskip("aioterabox")
+
+    async def handler(_request):
+        await asyncio.sleep(30)
+
+    async with _range_server(monkeypatch, handler) as (terabox, client, base):
+        cancel = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.2, cancel.set)
+        with pytest.raises(terabox.TeraboxCancelled):
+            await asyncio.wait_for(
+                client.download_file(
+                    terabox.TeraboxFile(
+                        "big.bin", "/big.bin", "1", len(_PAYLOAD), url=f"{base}/a"
+                    ),
+                    str(tmp_path / "big.bin"),
+                    cancel_event=cancel,
+                ),
+                timeout=5,
+            )
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_terabox_refresh_never_swaps_same_named_files():
+    pytest.importorskip("aioterabox")
+    import terabox
+
+    def entry(folder, fs_id, size=5):
+        return terabox.TeraboxFile(
+            "01.mkv", f"/{folder}/01.mkv", fs_id, size, url=f"https://d.example/{folder}"
+        )
+
+    client = terabox.TeraboxClient()
+    client._share_link = "https://terabox.com/s/1example"
+    client._resolve_public_share = AsyncMock(
+        return_value=terabox.ResolveResult("Show", [entry("S1", "1"), entry("S2", "2")], True)
+    )
+    wanted, unknown, changed = entry("S2", "2"), entry("S3", "3"), entry("S2", "2", 9)
+
+    assert await client._refresh_file_url(wanted)
+    assert wanted.url == "https://d.example/S2"
+    assert not await client._refresh_file_url(unknown)
+    assert not await client._refresh_file_url(changed)
+    client._resolve_public_share.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_terabox_task_downloads_files_in_parallel_with_unique_names(tmp_path):
+    pytest.importorskip("aioterabox")
+    from bot.helper.listeners.terabox_listener import TeraboxDownloadTracker
+    from terabox import TeraboxCancelled, TeraboxClient, TeraboxError, TeraboxFile
+
+    # The module's own imports start the whole bot, so load only these functions.
+    source = Path("bot/helper/mirror_leech_utils/download_utils/terabox_download.py")
+    wanted = {"_sanitize_name", "_unique_destinations", "_destination", "_download_files"}
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    tree.body = [node for node in tree.body if getattr(node, "name", "") in wanted]
+    module = {
+        "_UNSAFE_NAME_CHARS": re.compile(r'[/\\\x00:*?"<>|]'),
+        "Config": SimpleNamespace(DIRECT_PARALLELISM=4),
+        "LOGGER": MagicMock(),
+        "Semaphore": asyncio.Semaphore,
+        "TeraboxCancelled": TeraboxCancelled,
+        "TeraboxError": TeraboxError,
+        "aiopath": SimpleNamespace(exists=AsyncMock(return_value=False)),
+        "escape": str,
+        "gather": asyncio.gather,
+        "os": os,
+        "partial": partial,
+        "send_message": AsyncMock(),
+    }
+    exec(compile(tree, str(source), "exec"), module)
+    live = peak = 0
+
+    async def download_file(file, destination, *, progress_cb, cancel_event):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        progress_cb(1, file.size)
+        await asyncio.sleep(0.01)
+        live -= 1
+        if file.name == "bad":
+            raise TeraboxError("refused")
+        with open(destination, "wb") as output:
+            output.write(b"x" * file.size)
+
+    listener = SimpleNamespace(
+        name="Pack",
+        is_cancelled=False,
+        message=None,
+        on_download_error=AsyncMock(),
+        on_download_complete=AsyncMock(),
+    )
+    client = TeraboxClient()
+    client.download_file = download_file
+    tracker = TeraboxDownloadTracker(listener)
+    names = ["a:b.txt", "a?b.txt", "bad", "é" * 200 + ".mkv"]
+    files = [TeraboxFile(name, f"/{name}", name, size=3) for name in names]
+
+    await module["_download_files"](listener, client, str(tmp_path), files, tracker)
+
+    listener.on_download_complete.assert_awaited_once()
+    listener.on_download_error.assert_not_awaited()
+    assert 1 < peak <= 4
+    assert tracker.downloaded_bytes == 9
+    saved = sorted(path.name for path in (tmp_path / "Pack").iterdir())
+    assert saved[:2] == ["a_b (2).txt", "a_b.txt"]
+    assert saved[2].endswith("é.mkv") and len(saved[2].encode()) <= 240

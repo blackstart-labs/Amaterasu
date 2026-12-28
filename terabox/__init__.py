@@ -10,8 +10,19 @@ from __future__ import annotations
 
 import json
 import os
-from asyncio import Event, Lock, sleep, to_thread
-from contextlib import asynccontextmanager
+from asyncio import (
+    FIRST_COMPLETED,
+    Event,
+    Lock,
+    Semaphore,
+    create_task,
+    gather,
+    sleep,
+    to_thread,
+    wait,
+)
+from collections import deque
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from http.cookiejar import MozillaCookieJar
 from ipaddress import ip_address
@@ -19,6 +30,7 @@ from logging import getLogger
 from pathlib import Path
 from re import DOTALL, IGNORECASE
 from re import compile as re_compile
+from time import monotonic
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -52,6 +64,14 @@ _CONTENT_RANGE = re_compile(
 _DOWNLOAD_ATTEMPTS = 4
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_read=90)
+# TeraBox paces each connection, so large files are fetched as parallel ranges.
+_SEGMENT_CONNECTIONS = 8
+_MAX_SEGMENT_CONNECTIONS = 16
+_SEGMENT_THRESHOLD = 16 * 1024 * 1024
+_SEGMENT_MIN_SIZE = 2 * 1024 * 1024
+_SEGMENT_MAX_SIZE = 64 * 1024 * 1024
+_SEGMENT_ATTEMPTS = 6
+_REFRESH_INTERVAL = 60
 _RETRYABLE_HTTP = {408, 425, 429, 500, 502, 503, 504}
 _EXPIRED_LINK_HTTP = {401, 403, 404, 410}
 _ACCOUNT_PAGE_SIZE = 1000
@@ -67,6 +87,10 @@ class TeraboxPasswordError(TeraboxError):
 
 
 class TeraboxCancelled(TeraboxError):
+    pass
+
+
+class _RangeRejected(TeraboxError):
     pass
 
 
@@ -295,6 +319,11 @@ def _response_total(headers, fallback: int = 0) -> int:
     return int(headers.get("Content-Length", fallback) or fallback)
 
 
+def _allocate(path: str, size: int):
+    with open(path, "wb") as output:
+        output.truncate(size)
+
+
 def _safe_transfer_reason(error: Exception) -> str:
     if isinstance(error, aiohttp.ClientResponseError):
         return f"HTTP {error.status}"
@@ -464,6 +493,10 @@ class TeraboxClient:
         self._client: _AccountClient | None = None
         self._share_link = ""
         self._resolve_lock = Lock()
+        self._refresh_lock = Lock()
+        self._refreshed_at: dict[str, float] = {}
+        self._refreshed_share: tuple[float, ResolveResult] | None = None
+        self._segment_slots = Semaphore(_MAX_SEGMENT_CONNECTIONS)
 
     async def _ensure_session(self):
         if self._session is None or self._session.closed:
@@ -471,6 +504,7 @@ class TeraboxClient:
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=_DOWNLOAD_TIMEOUT,
+                read_bufsize=_DOWNLOAD_CHUNK_SIZE,
             )
         return self._session
 
@@ -801,29 +835,200 @@ class TeraboxClient:
                 return False
         try:
             async with self._resolve_lock:
-                refreshed = await self._resolve_public_share(self._share_link)
-                match = next(
-                    (
-                        candidate
-                        for candidate in refreshed.file_entries
-                        if candidate.path == file.path
-                        or candidate.fs_id == file.fs_id
-                        or candidate.name == file.name
-                    ),
-                    None,
-                )
-                if not match:
-                    return False
-                file.url = match.url
-                file.headers = match.headers
-                file.size = match.size or file.size
-                return bool(file.url)
+                cached = self._refreshed_share
+                if cached and monotonic() - cached[0] < _REFRESH_INTERVAL:
+                    refreshed = cached[1]
+                else:
+                    refreshed = await self._resolve_public_share(self._share_link)
+                    self._refreshed_share = (monotonic(), refreshed)
+            entries = refreshed.file_entries
+            # Folders can repeat a name, so it only counts when it is unambiguous.
+            matches = (
+                [entry for entry in entries if entry.path == file.path]
+                or [entry for entry in entries if entry.fs_id == file.fs_id]
+                or [entry for entry in entries if entry.name == file.name]
+            )
+            if len(matches) != 1:
+                return False
+            match = matches[0]
+            if file.size and match.size and match.size != file.size:
+                return False
+            file.url = match.url
+            file.headers = match.headers
+            file.size = match.size or file.size
+            return bool(file.url)
         except Exception as error:
             _LOGGER.warning(
                 "Could not refresh TeraBox direct link (%s)",
                 _safe_transfer_reason(error),
             )
             return False
+
+    async def _refresh_stale_url(self, file: TeraboxFile, used_url: str):
+        """Refresh once for all the connections that saw ``used_url`` fail."""
+        async with self._refresh_lock:
+            last_refresh = self._refreshed_at.get(file.path)
+            if file.url != used_url or (
+                last_refresh is not None
+                and monotonic() - last_refresh < _REFRESH_INTERVAL
+            ):
+                return
+            await self._refresh_file_url(file)
+            self._refreshed_at[file.path] = monotonic()
+
+    def _request_options(self, file: TeraboxFile, byte_range: str = "") -> dict:
+        headers = _headers_dict(file.headers)
+        headers.setdefault("Accept-Encoding", "identity")
+        if byte_range:
+            headers["Range"] = f"bytes={byte_range}"
+        account_cookies = (
+            self._client.request_cookies
+            if self._client is not None and not self._share_link
+            else None
+        )
+        if account_cookies:
+            base_headers = getattr(self._client, "_base_headers", {})
+            headers.setdefault(
+                "User-Agent",
+                str(base_headers.get("User-Agent") or "Mozilla/5.0"),
+            )
+            headers.setdefault(
+                "Referer",
+                str(
+                    base_headers.get("Referer")
+                    or getattr(self._client, "base_url", _DEFAULT_ACCOUNT_BASE_URL)
+                    + "/main"
+                ),
+            )
+        return {
+            "headers": headers,
+            "cookies": account_cookies,
+            "allow_redirects": True,
+            "timeout": _DOWNLOAD_TIMEOUT,
+            "proxy": self.proxy_url,
+        }
+
+    async def _download_segments(
+        self, file: TeraboxFile, destination: str, progress_cb=None
+    ) -> bool:
+        """Download over parallel ranges; False means a single stream is needed."""
+        # Never named .part: that file's length is what a single stream resumes from.
+        scratch = destination + ".seg"
+        size = file.size
+        step = min(
+            max(size // (_SEGMENT_CONNECTIONS * 4), _SEGMENT_MIN_SIZE),
+            _SEGMENT_MAX_SIZE,
+        )
+        pending = deque(
+            (start, min(start + step, size)) for start in range(0, size, step)
+        )
+        active = min(_SEGMENT_CONNECTIONS, len(pending))
+        written = 0
+
+        async def fetch(output, start, end):
+            """Stream one range, returning where it stopped and why."""
+            nonlocal written
+            try:
+                async with (
+                    self._segment_slots,
+                    self._session.get(
+                        file.url, **self._request_options(file, f"{start}-{end - 1}")
+                    ) as response,
+                ):
+                    response.raise_for_status()
+                    content_range = _CONTENT_RANGE.fullmatch(
+                        str(response.headers.get("Content-Range", ""))
+                    )
+                    if (
+                        response.status != 206
+                        or not content_range
+                        or int(content_range.group(1)) != start
+                        or content_range.group(3) not in {"*", str(size)}
+                    ):
+                        raise _RangeRejected("The server rejected a byte range")
+                    async for chunk in response.content.iter_chunked(
+                        _DOWNLOAD_CHUNK_SIZE
+                    ):
+                        chunk = chunk[: end - start]
+                        await output.write(chunk)
+                        start += len(chunk)
+                        written += len(chunk)
+                        if progress_cb:
+                            progress_cb(written, size)
+                if start < end:
+                    raise TeraboxError("The server closed a byte range early")
+            except (
+                aiohttp.ClientError,
+                ConnectionError,
+                TeraboxError,
+                TimeoutError,
+            ) as error:
+                return start, error
+            return start, None
+
+        async def worker():
+            nonlocal active
+            async with aiopen(scratch, "r+b") as output:
+                while pending:
+                    start, end = pending.popleft()
+                    await output.seek(start)
+                    failures = 0
+                    while start < end:
+                        url, previous = file.url, start
+                        start, error = await fetch(output, start, end)
+                        if error is None:
+                            break
+                        if start - previous >= _DOWNLOAD_CHUNK_SIZE:
+                            failures = 0
+                        failures += 1
+                        if isinstance(error, _RangeRejected) and not written:
+                            raise error
+                        if failures >= _SEGMENT_ATTEMPTS:
+                            # The host may allow fewer connections: leave this
+                            # range to the others unless this is the last one.
+                            pending.appendleft((start, end))
+                            active -= 1
+                            if active:
+                                return
+                            raise error
+                        if (
+                            getattr(error, "status", None) in _EXPIRED_LINK_HTTP
+                            or failures > 1
+                        ):
+                            await self._refresh_stale_url(file, url)
+                        await sleep(min(2 ** (failures - 1), 8))
+            active -= 1
+
+        try:
+            if not file.url:
+                file.url = await self._account_download_url(file)
+            file.url = _validated_download_url(
+                file.url,
+                account_only=self._client is not None and not self._share_link,
+            )
+            await to_thread(_allocate, scratch, size)
+            workers = [create_task(worker()) for _ in range(active)]
+            try:
+                await gather(*workers)
+            finally:
+                for task in workers:
+                    task.cancel()
+                await gather(*workers, return_exceptions=True)
+            if written != size:
+                raise TeraboxError(
+                    f"Incomplete transfer: received {written} of {size} bytes"
+                )
+            await to_thread(os.replace, scratch, destination)
+            return True
+        except Exception as error:
+            reason = _safe_transfer_reason(error)
+            if not written:
+                _LOGGER.info("TeraBox parallel download unavailable (%s)", reason)
+                return False
+            raise TeraboxError(f"Parallel download failed ({reason})") from None
+        finally:
+            with suppress(FileNotFoundError):
+                os.remove(scratch)
 
     async def download_file(
         self,
@@ -833,15 +1038,43 @@ class TeraboxClient:
         progress_cb=None,
         cancel_event: Event | None = None,
     ):
+        if cancel_event is None:
+            await self._transfer_file(file, destination, progress_cb)
+            return
+        if cancel_event.is_set():
+            raise TeraboxCancelled("Transfer cancelled")
+        # Racing the event stops stalled reads too, not only the next chunk.
+        transfer = create_task(self._transfer_file(file, destination, progress_cb))
+        cancelled = create_task(cancel_event.wait())
+        try:
+            await wait({transfer, cancelled}, return_when=FIRST_COMPLETED)
+            if not transfer.done():
+                raise TeraboxCancelled("Transfer cancelled")
+            transfer.result()
+        finally:
+            transfer.cancel()
+            cancelled.cancel()
+            await gather(transfer, cancelled, return_exceptions=True)
+
+    async def _transfer_file(
+        self, file: TeraboxFile, destination: str, progress_cb=None
+    ):
         await self._ensure_session()
         destination = os.path.abspath(destination)
         partial = destination + ".part"
         await makedirs(os.path.dirname(destination), exist_ok=True)
+        if (
+            file.size >= _SEGMENT_THRESHOLD
+            and not os.path.exists(partial)
+            and await self._download_segments(file, destination, progress_cb)
+        ):
+            return
         last_error: Exception | None = None
         refresh_attempted = False
-        for attempt in range(_DOWNLOAD_ATTEMPTS):
-            if cancel_event and cancel_event.is_set():
-                raise TeraboxCancelled("Transfer cancelled")
+        attempt = 0
+        furthest = 0
+        while attempt < _DOWNLOAD_ATTEMPTS:
+            written = 0
             try:
                 if not file.url:
                     file.url = await self._account_download_url(file)
@@ -862,36 +1095,9 @@ class TeraboxClient:
                 if file.size and offset > file.size:
                     await to_thread(os.remove, partial)
                     offset = 0
-                headers = _headers_dict(file.headers)
-                headers.setdefault("Accept-Encoding", "identity")
-                if offset:
-                    headers["Range"] = f"bytes={offset}-"
-                account_cookies = (
-                    self._client.request_cookies
-                    if self._client is not None and not self._share_link
-                    else None
-                )
-                if account_cookies:
-                    base_headers = getattr(self._client, "_base_headers", {})
-                    headers.setdefault(
-                        "User-Agent",
-                        str(base_headers.get("User-Agent") or "Mozilla/5.0"),
-                    )
-                    headers.setdefault(
-                        "Referer",
-                        str(
-                            base_headers.get("Referer")
-                            or getattr(self._client, "base_url", _DEFAULT_ACCOUNT_BASE_URL)
-                            + "/main"
-                        ),
-                    )
                 async with self._session.get(
                     file.url,
-                    headers=headers,
-                    cookies=account_cookies,
-                    allow_redirects=True,
-                    timeout=_DOWNLOAD_TIMEOUT,
-                    proxy=self.proxy_url,
+                    **self._request_options(file, f"{offset}-" if offset else ""),
                 ) as response:
                     if response.status == 416 and file.size and offset == file.size:
                         await to_thread(os.replace, partial, destination)
@@ -901,6 +1107,7 @@ class TeraboxClient:
                     if response.status in _EXPIRED_LINK_HTTP and not refresh_attempted:
                         refresh_attempted = True
                         if await self._refresh_file_url(file):
+                            attempt += 1
                             continue
                     if response.status in _RETRYABLE_HTTP:
                         raise aiohttp.ClientResponseError(
@@ -940,10 +1147,6 @@ class TeraboxClient:
                         async for chunk in response.content.iter_chunked(
                             _DOWNLOAD_CHUNK_SIZE
                         ):
-                            if cancel_event and cancel_event.is_set():
-                                raise TeraboxCancelled("Transfer cancelled")
-                            if not chunk:
-                                continue
                             await output.write(chunk)
                             written += len(chunk)
                             if progress_cb:
@@ -959,18 +1162,22 @@ class TeraboxClient:
                 if progress_cb:
                     progress_cb(file.size, file.size)
                 return
-            except TeraboxCancelled:
-                raise
             except Exception as error:
                 last_error = error
+                attempt += 1
+                if written >= furthest + _DOWNLOAD_CHUNK_SIZE:
+                    # Only consecutive failures without new data use up attempts.
+                    furthest = written
+                    attempt = 0
+                    refresh_attempted = False
                 if not refresh_attempted and isinstance(
                     error,
                     (TeraboxError, aiohttp.ClientError, TimeoutError),
                 ):
                     refresh_attempted = True
                     await self._refresh_file_url(file)
-                if attempt + 1 < _DOWNLOAD_ATTEMPTS:
-                    await sleep(min(2**attempt, 8))
+                if attempt < _DOWNLOAD_ATTEMPTS:
+                    await sleep(min(2 ** max(attempt - 1, 0), 8))
         raise TeraboxError(
             f"Download failed after {_DOWNLOAD_ATTEMPTS} attempts "
             f"({_safe_transfer_reason(last_error or TeraboxError('unknown error'))})"
