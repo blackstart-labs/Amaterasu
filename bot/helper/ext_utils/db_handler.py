@@ -124,11 +124,11 @@ class DbManager:
             self._conn.close()
         self._conn = None
 
-    async def migrate_from_wzmlx(self):
-        """One-time migration from WZML-X (wzmlx db) to Amaterasu (amaterasu db).
+    async def migrate_legacy_database(self):
+        """One-time migration from the predecessor bot's database to amaterasu.
 
         Only runs on first deployment when amaterasu database has no data.
-        Copies all collections from wzmlx except settings.deployConfig.
+        Copies all collections except settings.deployConfig.
         """
         if self._return or self._conn is None:
             return
@@ -140,29 +140,29 @@ class DbManager:
                 if await self.db[coll_name].count_documents({}, limit=1) > 0:
                     LOGGER.info(
                         "Amaterasu database already has data. "
-                        "Skipping WZML-X migration."
+                        "Skipping legacy migration."
                     )
                     return
 
-            # Check if wzmlx database exists with data
-            wzmlx_db = self._conn.wzmlx
-            wzmlx_collections = await wzmlx_db.list_collection_names()
-            if not wzmlx_collections:
+            # Check if the predecessor's database exists with data
+            legacy_db = self._conn["wzmlx"]
+            legacy_collections = await legacy_db.list_collection_names()
+            if not legacy_collections:
                 LOGGER.info(
-                    "No WZML-X (wzmlx) database found. Skipping migration."
+                    "No legacy database found. Skipping migration."
                 )
                 return
 
             LOGGER.info(
-                "WZML-X database detected! Starting one-time migration "
-                "from wzmlx → amaterasu..."
+                "Legacy database detected! Starting one-time migration "
+                "into amaterasu..."
             )
 
             total_docs = 0
             total_collections = 0
 
-            for coll_name in wzmlx_collections:
-                source_coll = wzmlx_db[coll_name]
+            for coll_name in legacy_collections:
+                source_coll = legacy_db[coll_name]
                 doc_count = await source_coll.count_documents({})
                 if doc_count == 0:
                     continue
@@ -189,15 +189,15 @@ class DbManager:
                         )
 
             LOGGER.info(
-                f"WZML-X → Amaterasu migration complete! "
+                f"Legacy database migration complete! "
                 f"Migrated {total_docs} documents across "
                 f"{total_collections} collections."
             )
 
         except PyMongoError as e:
-            LOGGER.error(f"Error during WZML-X migration: {e}")
+            LOGGER.error(f"Error during legacy migration: {e}")
         except Exception as e:
-            LOGGER.error(f"Unexpected error during WZML-X migration: {e}")
+            LOGGER.error(f"Unexpected error during legacy migration: {e}")
 
     async def update_deploy_config(self):
         if self._return:

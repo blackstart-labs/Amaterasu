@@ -256,3 +256,76 @@ test('merged playback keeps one timeline across a part boundary', async () => {
   assert.equal(video.live.src, 'c');
   assert.equal(video.paused, true);
 });
+
+test('remux stream restarts only for uncovered seeks and resumes a dropped download', async () => {
+  const remuxSource = readFileSync(resolve(__dirname, '../web/static/js/remux-stream.js'), 'utf8');
+  const ranges = (list) => ({ length: list.length, start: (i) => list[i][0], end: (i) => list[i][1] });
+  const requests = [];
+  class SourceBuffer extends EventTarget {
+    updating = false;
+    abort() {}
+    remove() { video.buffered = ranges([]); this.finish(); }
+    appendBuffer([start, end]) { video.buffered = ranges([[start, end]]); this.finish(); }
+    finish() { this.updating = true; setImmediate(() => { this.updating = false; this.dispatchEvent(new Event('updateend')); }); }
+  }
+  class MediaSource extends EventTarget {
+    static isTypeSupported() { return true; }
+    readyState = 'open';
+    constructor() { super(); setImmediate(() => this.dispatchEvent(new Event('sourceopen'))); }
+    addSourceBuffer() { return new SourceBuffer(); }
+    endOfStream() { this.readyState = 'ended'; }
+  }
+  const video = Object.assign(new EventTarget(), {
+    currentTime: 0, buffered: ranges([]), error: null, removeAttribute() {}, load() {},
+  });
+  // Each reply delivers one buffered range, then closes the connection.
+  const replies = [[[0, 50]], [[49, 100]]];
+  const context = vm.createContext({
+    AbortController, Event,
+    URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+    window: { MediaSource, setTimeout: (run) => setImmediate(run), clearTimeout() {} },
+    fetch: async (url) => {
+      requests.push(url);
+      const chunks = replies.shift() || [];
+      return { ok: true, body: { getReader: () => ({ read: async () => (chunks.length ? { value: chunks.shift(), done: false } : { done: true }) }) } };
+    },
+  });
+  vm.runInContext(remuxSource, context);
+  const stream = new context.window.AmaterasuRemuxStream(video, { url: '/remux/x', type: 'video/mp4', duration: 100 });
+  // The fake timer also drives the start timeout, so begin the download directly.
+  stream.media = new MediaSource();
+  stream.buffer = stream.media.addSourceBuffer();
+  stream.audioIndex = 1;
+  stream.ready = true;
+  stream.restart(0); // settles only as playback advances
+  for (let turn = 0; turn < 20; turn += 1) { video.currentTime = Math.min(60, turn * 5); await tick(); }
+  assert.deepEqual(requests.slice(0, 2), ['/remux/x?audio=1&t=0.000', '/remux/x?audio=1&t=49.000']);
+  assert.equal(stream.media.readyState, 'ended');
+
+  video.currentTime = 80;
+  video.dispatchEvent(new Event('seeking'));
+  await tick();
+  assert.equal(requests.length, 2, 'a buffered seek needs no request');
+  video.currentTime = 20;
+  video.dispatchEvent(new Event('seeking'));
+  for (let turn = 0; turn < 4; turn += 1) await tick();
+  assert.equal(requests[2], '/remux/x?audio=1&t=19.000');
+
+  // Paused: the browser keeps its last frame and never fires "canplay" again.
+  let poll;
+  context.window.setInterval = (run) => { poll = run; };
+  context.window.clearInterval = () => { poll = null; };
+  context.window.setTimeout = () => {};
+  video.readyState = 4;
+  replies.length = 0;
+  replies.push([[19, 100]]);
+  let settled = false;
+  const switching = stream.selectAudio(0).then(() => { settled = true; });
+  poll();
+  await tick();
+  assert.equal(settled, false, 'the old audio in the buffer does not count');
+  for (let turn = 0; turn < 6; turn += 1) { poll?.(); await tick(); }
+  await switching;
+  assert.equal(requests.at(-1), '/remux/x?audio=0&t=19.000');
+  stream.destroy();
+});

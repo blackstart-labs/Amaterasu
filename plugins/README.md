@@ -1,6 +1,6 @@
 # Amaterasu Plugins
 
-A plugin is a folder in here holding a `wzml_plugin.yml` manifest and one or more
+A plugin is a folder in here holding a `plugin.yml` manifest and one or more
 Python files. Manage them from Telegram with `/plugins` — browse the marketplace,
 upload a `.zip`, install from GitHub, and enable or disable anything live without
 restarting the bot.
@@ -36,7 +36,7 @@ restarting the bot.
 
 A working plugin is two files. Create `plugins/hello/`:
 
-**`plugins/hello/wzml_plugin.yml`**
+**`plugins/hello/plugin.yml`**
 
 ```yaml
 name: hello
@@ -73,7 +73,7 @@ Press **Rescan** in `/plugins → Installed`, or restart. `/hello` now works, an
 ```
 plugins/
   hello/
-    wzml_plugin.yml      required — the manifest
+    plugin.yml           required — the manifest
     hello.py             the manifest's `entry`
     helpers.py           optional siblings, imported with `from .helpers import ...`
     assets/              any files you like; they travel with the plugin
@@ -87,7 +87,7 @@ data in `/plugins`.
 
 ## Manifest reference
 
-`wzml_plugin.yml` is the single source of truth. Nothing about a plugin's
+`plugin.yml` is the single source of truth. Nothing about a plugin's
 commands lives in Python.
 
 ### Top level
@@ -112,8 +112,7 @@ commands lives in Python.
 
 Unknown top-level keys are **ignored with a warning**, never fatal — a manifest
 written for a newer bot still loads on an older one. These older spellings are
-accepted as aliases: `main_file` → `entry`, `min_wzml_version` →
-`min_bot_version`, `max_wzml_version` → `max_bot_version`, `settings_schema` →
+accepted as aliases: `main_file` → `entry`, `settings_schema` →
 `config_schema`, `deps` → `python_dependencies`.
 
 ### `commands[]`
@@ -453,8 +452,8 @@ Three routes, open to the owner and sudo users:
 
 ```
 hello.zip                       hello.zip
-  wzml_plugin.yml                 hello/
-  hello.py                          wzml_plugin.yml
+  plugin.yml                      hello/
+  hello.py                          plugin.yml
                                     hello.py
 ```
 

@@ -17,6 +17,7 @@
   // tests/test_filetolink_streaming.py); Vite emits them as content-hashed
   // assets so every deploy busts the cache.
   import libmediaPlayerUrl from "../../../../static/js/libmedia-player.js?url";
+  import remuxStreamUrl from "../../../../static/js/remux-stream.js?url";
   import playerControllerUrl from "../../../../static/js/player.js?url";
 
   interface Subtitle {
@@ -92,8 +93,8 @@
     };
     installLucideShim();
     createIcons();
-    loadScript(libmediaPlayerUrl)
-      .then(() => loadScript(playerControllerUrl))
+    // Downloaded in parallel; loadScript keeps the execution order.
+    Promise.all([loadScript(libmediaPlayerUrl), loadScript(remuxStreamUrl), loadScript(playerControllerUrl)])
       .catch(() => {
         runtimeError =
           "The player controls could not load. Use Download below, or reload the page.";
@@ -112,7 +113,7 @@
       <div class="stream-player stream-player--{type}">
         {#if type === "video"}
           <div class="am-player is-paused" id="am-player" data-player-shell data-scheme="dark">
-            <video id="player" playsinline controls preload="metadata" poster={d.poster_url || undefined}>
+            <video id="player" playsinline controls preload="auto" poster={d.poster_url || undefined}>
               <source src={d.file_url} type={d.mime_type} />
               {#each subtitles as sub (sub.url)}
                 <track kind="subtitles" src={sub.url} label={sub.label} srclang={sub.srclang} />
@@ -129,6 +130,10 @@
             </div>
 
             <div class="am-overlay" id="tap-layer" aria-hidden="true"></div>
+            <div class="am-spinner" role="status" aria-label="Loading"></div>
+            <button class="am-big-play" id="big-play-btn" type="button" aria-label="Play video">
+              <i data-lucide="play"></i>
+            </button>
             <div class="am-toast-stack" id="player-toasts" aria-live="polite" aria-atomic="false"></div>
             <div class="am-seek-indicator" id="seek-indicator">+10s</div>
             <div class="am-gesture-indicator" id="gesture-left" data-side="left" aria-hidden="true">
@@ -164,11 +169,11 @@
               <div class="am-track-list" id="subtitle-track-list"></div>
               <div id="subtitle-compatibility" hidden>
                 <label class="am-track-option">
-                  <input id="subtitle-plain-text" type="checkbox" aria-describedby="subtitle-plain-text-help" />
-                  <span>Use plain text subtitles</span>
+                  <input id="subtitle-styled" type="checkbox" aria-describedby="subtitle-styled-help" />
+                  <span>Show original styling</span>
                 </label>
-                <p class="am-track-status" id="subtitle-plain-text-help">
-                  Try this if styled subtitles disappear after seeking. Styling is removed; the first load may take longer.
+                <p class="am-track-status" id="subtitle-styled-help">
+                  Keeps the file's fonts, colours and positions. Starts slower and uses more of your device's power.
                 </p>
               </div>
               <div class="am-panel-row">
@@ -206,7 +211,7 @@
               </div>
               <div class="am-panel-row">
                 <span>Autoplay next</span>
-                <button class="am-toggle" id="autoplay-next-btn" type="button" aria-label="Autoplay next instructions">Setup</button>
+                <button class="am-toggle" id="autoplay-next-btn" type="button" aria-label="Autoplay next">On</button>
               </div>
             </div>
 
@@ -240,6 +245,7 @@
                     <button class="am-btn am-extra-desktop" id="mute-btn" type="button" aria-label="Mute" title="Volume">
                       <i data-lucide="volume-2"></i>
                     </button>
+                    <input class="am-volume am-extra-desktop" id="volume-range" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume" />
                     <button class="am-btn" id="audio-btn" type="button" aria-label="Audio tracks" aria-controls="audio-panel" aria-expanded="false" title="Audio tracks" hidden>
                       <i data-lucide="languages"></i>
                     </button>
@@ -249,7 +255,7 @@
                     <button class="am-btn" id="settings-btn" type="button" aria-label="Settings" aria-controls="settings-panel" aria-expanded="false" title="Playback settings">
                       <i data-lucide="settings"></i>
                     </button>
-                    <button class="am-btn am-extra-desktop" id="theater-btn" type="button" aria-label="Toggle theater mode" title="Theater mode">
+                    <button class="am-btn am-extra-desktop am-theater-btn" id="theater-btn" type="button" aria-label="Toggle theater mode" title="Theater mode">
                       <i data-lucide="rectangle-horizontal"></i>
                     </button>
                     <button class="am-btn" id="fullscreen-btn" type="button" aria-label="Fullscreen" title="Fullscreen">
@@ -355,7 +361,7 @@
       <div class="inset am-shortcut"><span>Volume up</span><kbd>Up</kbd></div>
       <div class="inset am-shortcut"><span>Volume down</span><kbd>Down</kbd></div>
       <div class="inset am-shortcut"><span>Mute</span><kbd>M</kbd></div>
-      <div class="inset am-shortcut"><span>Fullscreen</span><kbd>F</kbd></div>
+      <div class="inset am-shortcut"><span>Fullscreen</span><kbd>F / Double-click</kbd></div>
       <div class="inset am-shortcut"><span>Debug stats</span><kbd>Ctrl Shift D</kbd></div>
     </div>
   </div>
@@ -599,6 +605,8 @@
     background: var(--stage);
     color: var(--text);
     touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
   }
 
   .am-player:fullscreen {
@@ -634,6 +642,68 @@
     display: none;
   }
 
+  /* ── Loading and centre play ─────────────────────────────────── */
+  .am-spinner,
+  .am-player .am-big-play {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    z-index: 3;
+    width: 4rem;
+    height: 4rem;
+    margin: -2rem 0 0 -2rem;
+    border-radius: 50%;
+  }
+
+  .am-spinner {
+    display: none;
+    border: 3px solid color-mix(in oklch, var(--text) 25%, transparent);
+    border-top-color: var(--text);
+    pointer-events: none;
+    /* Short waits should not flash a spinner. */
+    animation:
+      am-spin 800ms linear infinite,
+      am-fade-in 200ms 250ms both;
+  }
+
+  .am-player:global(.is-buffering) .am-spinner,
+  .am-player:global([aria-busy="true"]) .am-spinner {
+    display: block;
+  }
+
+  .am-player .am-big-play {
+    display: none;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    background: var(--primary-fill);
+    color: var(--button-text);
+    box-shadow: var(--shadow-float);
+  }
+
+  .am-player:global(.is-ready.is-paused):not(:global([aria-busy="true"])):not(:has(.am-panel:not([hidden]), .am-error-card:not([hidden])))
+    .am-big-play {
+    display: grid;
+  }
+
+  .am-big-play :global(svg) {
+    width: 1.6rem;
+    height: 1.6rem;
+    fill: currentColor;
+  }
+
+  @keyframes am-spin {
+    to {
+      transform: rotate(1turn);
+    }
+  }
+
+  @keyframes am-fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+
   .am-topbar,
   .am-controls {
     position: absolute;
@@ -655,8 +725,8 @@
 
   .am-player:global(.is-paused) .am-controls,
   .am-player:global(.is-paused) .am-topbar,
-  .am-player:focus-within .am-controls,
-  .am-player:focus-within .am-topbar {
+  .am-player:has(:global(:focus-visible)) .am-controls,
+  .am-player:has(:global(:focus-visible)) .am-topbar {
     opacity: 1;
     pointer-events: auto;
   }
@@ -785,6 +855,13 @@
     font-variant-numeric: tabular-nums;
   }
 
+  .am-volume {
+    width: 5rem;
+    min-height: 2rem;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   .am-progress-wrap {
     display: flex;
     align-items: center;
@@ -809,8 +886,17 @@
     border-radius: var(--radius-full);
     background: var(--line-strong);
     cursor: pointer;
+    touch-action: none;
     outline: none;
     transition: height var(--transition-fast);
+  }
+
+  /* The bar is thin; the area that takes the pointer is not. */
+  .am-progress::before {
+    content: "";
+    position: absolute;
+    inset: -0.875rem 0;
+    touch-action: none;
   }
 
   .am-progress:hover,
@@ -832,8 +918,8 @@
   }
 
   .am-progress-buffer {
-    background: var(--border);
-    opacity: 0.6;
+    background: var(--text-muted);
+    opacity: 0.55;
   }
 
   .am-progress-fill {
@@ -891,7 +977,7 @@
 
   .am-player:not(:global(.is-idle)) .am-subtitle-overlay,
   .am-player:global(.is-paused) .am-subtitle-overlay,
-  .am-player:focus-within .am-subtitle-overlay {
+  .am-player:has(:global(:focus-visible)) .am-subtitle-overlay {
     bottom: 8.25rem;
   }
 
@@ -996,6 +1082,10 @@
     width: 100%;
     min-height: 2rem;
     accent-color: var(--accent);
+  }
+
+  #subtitle-compatibility {
+    margin-top: var(--space-3);
   }
 
   .am-track-list {
@@ -1400,6 +1490,18 @@
     .am-player :global(.am-extra-desktop) {
       display: none;
     }
+
+    /* Always leave a way out of theater mode. */
+    :global(body.theater-mode) .am-player .am-theater-btn {
+      display: inline-flex;
+    }
+  }
+
+  /* Keyboard shortcuts mean nothing on a phone. */
+  @media (hover: none) and (pointer: coarse) {
+    .am-topbar {
+      display: none;
+    }
   }
 
   @media (max-width: 40rem) {
@@ -1422,7 +1524,7 @@
 
     .am-player:not(:global(.is-idle)) .am-subtitle-overlay,
     .am-player:global(.is-paused) .am-subtitle-overlay,
-    .am-player:focus-within .am-subtitle-overlay {
+    .am-player:has(:global(:focus-visible)) .am-subtitle-overlay {
       bottom: 5.875rem;
     }
 
@@ -1442,8 +1544,17 @@
     }
 
     .am-player .am-btn {
-      width: 2.25rem;
-      height: 2.25rem;
+      width: 2.5rem;
+      height: 2.5rem;
+    }
+
+    /* Clear of the control bar on a short inline picture. */
+    .am-spinner,
+    .am-player .am-big-play {
+      top: 32%;
+      width: 3.25rem;
+      height: 3.25rem;
+      margin: -1.625rem 0 0 -1.625rem;
     }
 
     .am-player .am-btn :global(svg) {
@@ -1485,11 +1596,6 @@
   @media (max-width: 26.25rem) {
     .am-player .am-seek-btn {
       display: none;
-    }
-
-    .am-player .am-btn {
-      width: 2rem;
-      height: 2rem;
     }
 
     .am-player .am-play-btn {

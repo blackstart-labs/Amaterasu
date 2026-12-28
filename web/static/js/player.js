@@ -211,6 +211,9 @@ function initAmaterasuPlayer() {
     const MIME_TYPE = config.mimeType || "application/octet-stream";
     const SUBTITLES = Array.isArray(config.subtitles) ? config.subtitles : [];
     const TRACKS_URL = config.tracksUrl || "";
+    const REMUX_URL = TRACKS_URL.replace("/api/tracks/", "/remux/");
+    // What browsers decode themselves. Other codecs play as silence, not as an error.
+    const NATIVE_AUDIO = /^(aac|mp3|opus|vorbis|flac|pcm_\w+)$/;
     const PLAYLIST = config.playlist || null;
     const LOG_PREFIX = "[Amaterasu Player]";
 
@@ -413,6 +416,8 @@ function initAmaterasuPlayer() {
     const autoplayNextBtn = document.getElementById("autoplay-next-btn");
     const infoResolution = document.getElementById("info-resolution");
     const helpModal = document.getElementById("help-modal");
+    const volumeRange = document.getElementById("volume-range");
+    const bigPlayBtn = document.getElementById("big-play-btn");
     const helpBtn = document.getElementById("help-btn");
     const helpCloseBtn = document.getElementById("help-close-btn");
     const errorCard = document.getElementById("error-card");
@@ -427,7 +432,7 @@ function initAmaterasuPlayer() {
     const subtitleStatus = document.getElementById("subtitle-status");
     const subtitleDelayInput = document.getElementById("subtitle-delay");
     const subtitleDelayValue = document.getElementById("subtitle-delay-value");
-    const subtitlePlainText = document.getElementById("subtitle-plain-text");
+    const subtitleStyled = document.getElementById("subtitle-styled");
     const panels = [settingsPanel, audioPanel, subtitlePanel];
 
     let rafId = 0;
@@ -450,6 +455,11 @@ function initAmaterasuPlayer() {
     let subtitleQueue = Promise.resolve();
     let subtitleDelay = 0;
     let subtitleRequest = null;
+    let subtitleFrom = 0; // where the running or finished extraction started
+    let subtitleDone = false;
+    let remux = null;
+    let remuxFailed = false;
+    let tracksReady = Promise.resolve();
     const subtitleCache = new Map();
     let decoderStartup = null;
     let audioSelectionId = 0;
@@ -497,11 +507,16 @@ function initAmaterasuPlayer() {
       showControls();
     }
 
+    function setBuffering(active) {
+      shell.classList.toggle("is-buffering", active);
+    }
+
     function updatePlayState() {
       const paused = video.paused;
       shell.classList.toggle("is-paused", paused);
       if (playBtn) playBtn.setAttribute("aria-label", paused ? "Play" : "Pause");
       setIcon(playBtn, paused ? "play" : "pause");
+      if (paused) setBuffering(false);
       if (rafId) {
         window.cancelAnimationFrame(rafId);
         rafId = 0;
@@ -514,6 +529,7 @@ function initAmaterasuPlayer() {
       const muted = video.muted || video.volume === 0;
       if (muteBtn) muteBtn.setAttribute("aria-label", muted ? "Unmute" : "Mute");
       setIcon(muteBtn, muted ? "volume-x" : video.volume < 0.5 ? "volume-1" : "volume-2");
+      if (volumeRange) volumeRange.value = String(video.muted ? 0 : video.volume);
       try {
         localStorage.setItem("amaterasu_volume", String(video.volume));
         localStorage.setItem("amaterasu_muted", String(video.muted));
@@ -530,7 +546,6 @@ function initAmaterasuPlayer() {
       seekIndicator.classList.remove("is-visible");
       void seekIndicator.offsetWidth;
       seekIndicator.classList.add("is-visible");
-      showToast(delta < 0 ? "Back 10 seconds" : "Forward 10 seconds", delta < 0 ? "rotate-ccw" : "rotate-cw", 1200);
       showControls();
     }
 
@@ -571,9 +586,10 @@ function initAmaterasuPlayer() {
         bufferedBar.style.width = "0%";
         return;
       }
+      // Show the range being played, not the furthest one: a seek can leave gaps.
       let bufferedEnd = 0;
       for (let index = 0; index < video.buffered.length; index += 1) {
-        bufferedEnd = Math.max(bufferedEnd, video.buffered.end(index));
+        if (video.buffered.start(index) <= video.currentTime + 0.5) bufferedEnd = video.buffered.end(index);
       }
       bufferedBar.style.width = `${clamp((bufferedEnd / video.duration) * 100, 0, 100)}%`;
     }
@@ -620,14 +636,47 @@ function initAmaterasuPlayer() {
       return option;
     }
 
-    async function activateAdvancedDecoder(audioIndex, label) {
+    function canRemux() {
+      return !remuxFailed
+        && video.tagName === "VIDEO"
+        && Boolean(window.AmaterasuRemuxStream?.supports(trackInfo.video?.mse));
+    }
+
+    function playbackState() {
+      return {
+        currentTime: Number(video.currentTime) || 0,
+        autoplay: !video.paused,
+        volume: video.volume,
+        muted: video.muted,
+        playbackRate: video.playbackRate,
+        loop: video.loop,
+      };
+    }
+
+    // The server's remuxed stream keeps the browser's own decoder. The JavaScript
+    // decoder is slower, so it is only for codecs and styling browsers cannot do.
+    async function activateAdvancedDecoder(audioIndex, label, styled = false) {
       if (!decoderStartup && video.tagName === "VIDEO") {
-        decoderStartup = startAdvancedDecoder().finally(() => { decoderStartup = null; });
+        const index = Number.isInteger(audioIndex) ? audioIndex : activeAudioIndex;
+        decoderStartup = (async () => {
+          const state = playbackState();
+          if (!styled) await tracksReady;
+          if (!styled && canRemux()) {
+            try {
+              await startRemux(index, state);
+              return;
+            } catch (error) {
+              console.warn(LOG_PREFIX, "Converted stream failed; trying the advanced decoder", error);
+              remuxFailed = true;
+            }
+          }
+          await startAdvancedDecoder(state);
+        })().finally(() => { decoderStartup = null; });
       }
       if (decoderStartup) await decoderStartup;
       video.setSubtitleDelay?.(subtitleDelay);
       if (Number.isInteger(audioIndex)) {
-        await video.selectAudioByIndex(audioIndex);
+        await video.selectAudioByIndex?.(audioIndex);
         activeAudioIndex = audioIndex;
         buildAudioTracks();
         if (label) showToast(`Audio: ${label}`, "languages");
@@ -635,20 +684,43 @@ function initAmaterasuPlayer() {
       return video;
     }
 
-    async function startAdvancedDecoder() {
+    async function startRemux(audioIndex, state) {
+      const media = video;
+      shell.setAttribute("aria-busy", "true");
+      remux ||= new window.AmaterasuRemuxStream(media, {
+        url: REMUX_URL,
+        type: trackInfo.video.mse,
+        duration: trackInfo.duration || media.duration || 0,
+      });
+      try {
+        const opening = remux.media ? remux.selectAudio(audioIndex) : remux.open(audioIndex, state.currentTime);
+        media.playbackRate = state.playbackRate;
+        // Asking right away keeps the viewer's click valid as permission to play.
+        if (state.autoplay) media.play().catch(() => undefined);
+        await opening;
+        activeAudioIndex = audioIndex;
+        errorCard.hidden = true;
+      } catch (error) {
+        stopRemux();
+        throw error;
+      } finally {
+        shell.setAttribute("aria-busy", "false");
+        updatePlayState();
+      }
+    }
+
+    function stopRemux() {
+      remux?.destroy();
+      remux = null;
+    }
+
+    async function startAdvancedDecoder(state) {
       if (!window.AmaterasuLibmediaPlayer) {
         throw new Error("Advanced decoder is unavailable");
       }
 
+      stopRemux();
       const previous = video;
-      const state = {
-        currentTime: Number(previous.currentTime) || 0,
-        autoplay: !previous.paused,
-        volume: previous.volume,
-        muted: previous.muted,
-        playbackRate: previous.playbackRate,
-        loop: previous.loop,
-      };
       previous.pause();
       if (hlsInstance) {
         hlsInstance.destroy();
@@ -689,7 +761,6 @@ function initAmaterasuPlayer() {
       video.loop = state.loop;
       video.style.filter = previous.style.filter;
       shell.setAttribute("aria-busy", "true");
-      showToast("Starting advanced decoder…", "languages", 4200);
       try {
         await advanced.open(absoluteStreamUrl, {
           audioIndex: activeAudioIndex,
@@ -708,6 +779,7 @@ function initAmaterasuPlayer() {
         video = previous;
         await loadHlsIfNeeded();
         previous.currentTime = state.currentTime;
+        previous.playbackRate = state.playbackRate;
         if (state.autoplay) previous.play().catch(() => undefined);
         showToast("Advanced decoder could not play this file", "triangle-alert", 4200);
         throw error;
@@ -724,7 +796,7 @@ function initAmaterasuPlayer() {
         if (decoderStartup) await decoderStartup;
         if (selectionId !== audioSelectionId) return;
         const nativeTracks = video.audioTracks;
-        if (nativeTracks && nativeTracks.length > index) {
+        if (!remux && nativeTracks && nativeTracks.length > index) {
           Array.from(nativeTracks).forEach((track, candidateIndex) => {
             track.enabled = candidateIndex === index;
           });
@@ -778,6 +850,20 @@ function initAmaterasuPlayer() {
         audioList.appendChild(createRadioOption("audio-track", label, index === activeAudioIndex, () => {
           switchAudioTrack(index, label).catch(() => undefined);
         }));
+      });
+    }
+
+    /** Switch engines when the browser would play this file silent or without a picture. */
+    function checkPlayable() {
+      if (decoderStartup || remux || video.tagName !== "VIDEO" || video.readyState < 1 || !trackInfo.video) return;
+      const codec = trackInfo.audio[0]?.codec;
+      const silent = codec && !NATIVE_AUDIO.test(codec)
+        && !({ ac3: "ac-3", eac3: "ec-3" }[codec] && video.canPlayType(`audio/mp4; codecs="${{ ac3: "ac-3", eac3: "ec-3" }[codec]}"`));
+      const blank = video.videoWidth === 0;
+      if (!silent && !blank) return;
+      activateAdvancedDecoder().catch((error) => {
+        console.warn(LOG_PREFIX, "Could not switch playback engine", error);
+        if (blank) showError();
       });
     }
 
@@ -849,12 +935,12 @@ function initAmaterasuPlayer() {
           return;
         }
 
-        if (subtitle.embedded && !subtitlePlainText?.checked && window.AmaterasuLibmediaPlayer) {
+        if (subtitle.embedded && subtitleStyled?.checked && window.AmaterasuLibmediaPlayer) {
           try {
             if (typeof video.selectSubtitleByIndex === "function") {
               await video.selectSubtitleByIndex(subtitle.index);
             } else {
-              await activateAdvancedDecoder();
+              await activateAdvancedDecoder(activeAudioIndex, "", true);
               if (selectionId !== subtitleSelectionId) return;
               await video.selectSubtitleByIndex(subtitle.index);
             }
@@ -873,34 +959,13 @@ function initAmaterasuPlayer() {
         }
         if (selectionId !== subtitleSelectionId) return;
         if (!subtitle.url || subtitle.url.startsWith("embedded:")) throw new Error("No subtitle fallback is available");
-        showToast("Loading subtitles…", "captions");
-        let cues = subtitleCache.get(subtitle.url);
-        if (!cues) {
-          subtitleRequest = new AbortController();
-          const response = await fetch(subtitle.url, { cache: "force-cache", signal: subtitleRequest.signal });
-          if (!response.ok) throw new Error(`Subtitle request failed: ${response.status}`);
-          cues = parseWebVtt(await response.text());
-          if (!cues.length) throw new Error("This subtitle track contains no readable cues");
-          if (subtitleCache.size >= 4) subtitleCache.delete(subtitleCache.keys().next().value);
-          subtitleCache.set(subtitle.url, cues);
-        }
+        const at = Number(video.currentTime) || 0;
+        await loadSubtitleCues(subtitle, selectionId, subtitle.embedded && at > 30 ? at - 15 : 0);
         if (selectionId !== subtitleSelectionId || activeSubtitleUrl !== subtitle.url) return;
-        subtitleCues = cues;
-        subtitleCueKey = null;
-        paintSubtitle();
         showToast(`Subtitles: ${label}`, "captions");
         if (subtitleStatus) subtitleStatus.textContent = label;
-      }).catch(async (error) => {
-        if (selectionId !== subtitleSelectionId || error.name === "AbortError") return;
-        activeSubtitleUrl = "";
-        activeSubtitle = null;
-        if (subtitleStatus) subtitleStatus.textContent = "Could not load this track. Select it to retry.";
-        await video.setSubtitleEnabled?.(false);
-        console.warn(LOG_PREFIX, "Subtitle load failed", error);
-        showToast("Could not load this subtitle track. Select it to retry.", "triangle-alert", 4200);
-      }).finally(() => {
+      }).catch((error) => failSubtitle(error, selectionId)).finally(() => {
         if (selectionId === subtitleSelectionId) {
-          subtitleRequest = null;
           subtitleList.setAttribute("aria-busy", "false");
           buildSubtitleTracks();
         }
@@ -908,11 +973,72 @@ function initAmaterasuPlayer() {
       return subtitleQueue;
     }
 
+    async function failSubtitle(error, selectionId) {
+      if (selectionId !== subtitleSelectionId || error.name === "AbortError") return;
+      activeSubtitleUrl = "";
+      activeSubtitle = null;
+      if (subtitleStatus) subtitleStatus.textContent = "Could not load this track. Select it to retry.";
+      await video.setSubtitleEnabled?.(false);
+      console.warn(LOG_PREFIX, "Subtitle load failed", error);
+      showToast("Could not load this subtitle track. Select it to retry.", "triangle-alert", 4200);
+      buildSubtitleTracks();
+    }
+
+    /** Resolves once the server answers; cues keep arriving and appear as they do. */
+    async function loadSubtitleCues(subtitle, selectionId, from) {
+      subtitleRequest?.abort();
+      const request = subtitleRequest = new AbortController();
+      const cached = subtitleCache.get(subtitle.url);
+      subtitleCues = cached || [];
+      subtitleFrom = cached ? 0 : from;
+      subtitleDone = Boolean(cached);
+      subtitleCueKey = null;
+      paintSubtitle();
+      if (cached) return;
+      const cues = subtitleCues;
+      const response = await fetch(from > 0 ? `${subtitle.url}?t=${from.toFixed(2)}` : subtitle.url, { signal: request.signal });
+      if (!response.ok) throw new Error(`Subtitle request failed: ${response.status}`);
+      const read = async () => {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let text = "";
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (request.signal.aborted) return;
+          text += done ? decoder.decode() : decoder.decode(value, { stream: true }).replace(/\r/g, "");
+          const cut = done ? text.length : text.lastIndexOf("\n\n") + 1; // whole cues only
+          if (cut > 0) {
+            for (const cue of parseWebVtt(text.slice(0, cut))) cues.push(cue);
+            text = text.slice(cut);
+            paintSubtitle();
+          }
+          if (done) break;
+        }
+        subtitleDone = true;
+        if (from > 0) return;
+        if (!cues.length) throw new Error("This subtitle track contains no readable cues");
+        if (subtitleCache.size >= 4) subtitleCache.delete(subtitleCache.keys().next().value);
+        subtitleCache.set(subtitle.url, cues);
+      };
+      read().catch((error) => { if (!request.signal.aborted) failSubtitle(error, selectionId); });
+    }
+
+    /** After a seek, restart extraction when the running one is nowhere near. */
+    function followSubtitle() {
+      if (!activeSubtitle?.embedded || !subtitleRequest || (subtitleStyled?.checked && video.selectSubtitleByIndex)) return;
+      const at = Number(video.currentTime) || 0;
+      const reached = subtitleCues.length ? subtitleCues[subtitleCues.length - 1].end : subtitleFrom;
+      if (at >= subtitleFrom && (subtitleDone || at <= reached + 120)) return;
+      const selectionId = subtitleSelectionId;
+      loadSubtitleCues(activeSubtitle, selectionId, at > 30 ? at - 15 : 0)
+        .catch((error) => failSubtitle(error, selectionId));
+    }
+
     function buildSubtitleTracks() {
       const embedded = Array.isArray(trackInfo.subtitle)
         ? trackInfo.subtitle.map((subtitle) => ({ ...subtitle, embedded: true }))
         : [];
-      document.getElementById("subtitle-compatibility").hidden = !embedded.some((track) => track.url && !track.url.startsWith("embedded:"));
+      document.getElementById("subtitle-compatibility").hidden = !embedded.some((track) => /^(ass|ssa)$/.test(track.codec || ""));
       const tracks = [
         ...SUBTITLES.map((subtitle, index) => ({
           ...subtitle,
@@ -948,9 +1074,11 @@ function initAmaterasuPlayer() {
         return;
       }
       try {
-        const response = await fetch(TRACKS_URL, { cache: "no-store" });
+        const response = await fetch(TRACKS_URL);
         if (response.ok) {
           const discovered = await response.json();
+          trackInfo.video = discovered?.video || null;
+          trackInfo.duration = Number(discovered?.duration) || 0;
           for (const kind of ["audio", "subtitle"]) {
             if (Array.isArray(discovered?.[kind]) && discovered[kind].length) trackInfo[kind] = discovered[kind];
           }
@@ -963,6 +1091,7 @@ function initAmaterasuPlayer() {
       if (
         Array.isArray(trackInfo.audio)
         && trackInfo.audio.length > 1
+        && !canRemux()
         && window.AmaterasuLibmediaPlayer
       ) {
         window.AmaterasuLibmediaPlayer.preload();
@@ -1202,11 +1331,29 @@ function initAmaterasuPlayer() {
       updateMuteState();
     }
 
+    function handleMediaError(target) {
+      if (target !== video || decoderStartup) return;
+      // 3: decoding failed, 4: format not supported. A rejected <source> leaves no error, only networkState 3.
+      if (target.tagName === "VIDEO" && ([3, 4].includes(target.error?.code) || target.networkState === 3)) {
+        if (remux) remuxFailed = true;
+        activateAdvancedDecoder().catch(showError);
+        return;
+      }
+      showError();
+    }
+
     function bindMediaEvents(target) {
       target.addEventListener("play", updatePlayState);
       target.addEventListener("pause", updatePlayState);
       target.addEventListener("volumechange", updateMuteState);
       target.addEventListener("progress", updateBuffered);
+      ["waiting", "seeking"].forEach((type) => target.addEventListener(type, () => {
+        if (target === video && !target.paused) setBuffering(true);
+      }));
+      ["playing", "canplay", "seeked", "error"].forEach((type) => target.addEventListener(type, () => {
+        if (target === video) setBuffering(false);
+      }));
+      target.addEventListener("playing", () => { if (target === video) errorCard.hidden = true; });
       target.addEventListener("timeupdate", () => {
         if (target !== video) return;
         updateProgress();
@@ -1214,28 +1361,18 @@ function initAmaterasuPlayer() {
       });
       target.addEventListener("seeked", () => {
         updateProgress();
+        updateBuffered();
         paintSubtitle();
+        if (target === video) followSubtitle();
       });
       target.addEventListener("loadedmetadata", () => {
         updateInfo();
+        checkPlayable();
         buildAudioTracks();
         buildSubtitleTracks();
         showControls();
       });
-      target.addEventListener("error", () => {
-        if (target !== video || decoderStartup) return;
-        const unsupported = target.error && target.error.code === 4;
-        if (
-          target === video
-          && target.tagName === "VIDEO"
-          && unsupported
-          && window.AmaterasuLibmediaPlayer
-        ) {
-          activateAdvancedDecoder().catch(showError);
-          return;
-        }
-        showError();
-      });
+      target.addEventListener("error", () => handleMediaError(target));
       target.addEventListener("ended", () => {
         if (target !== video) return;
         if (autoplayNext && PLAYLIST && PLAYLIST.next_url && !target.loop) {
@@ -1252,16 +1389,24 @@ function initAmaterasuPlayer() {
       updateMuteState();
       showToast(video.muted ? "Muted" : "Unmuted", video.muted ? "volume-x" : "volume-2");
     });
+    volumeRange?.addEventListener("input", () => {
+      video.volume = Number(volumeRange.value);
+      video.muted = video.volume === 0;
+      updateMuteState();
+    });
+    bigPlayBtn?.addEventListener("click", togglePlay);
     fullscreenBtn.addEventListener("click", () => toggleFullscreen().catch((error) => console.warn(LOG_PREFIX, "Fullscreen failed", error)));
-    theaterBtn.addEventListener("click", () => {
-      document.body.classList.toggle("theater-mode");
+    function toggleTheater() {
+      const on = document.body.classList.toggle("theater-mode");
+      theaterBtn.setAttribute("aria-pressed", String(on));
       try {
-        sessionStorage.setItem("amaterasu_theater", String(document.body.classList.contains("theater-mode")));
+        sessionStorage.setItem("amaterasu_theater", String(on));
       } catch (error) {
         console.warn(LOG_PREFIX, "Could not persist theater mode", error);
       }
-      showToast(document.body.classList.contains("theater-mode") ? "Theater mode on" : "Theater mode off", "rectangle-horizontal");
-    });
+      showToast(on ? "Theater mode on. Press Esc to leave." : "Theater mode off", "rectangle-horizontal");
+    }
+    theaterBtn.addEventListener("click", toggleTheater);
     settingsBtn.addEventListener("click", () => togglePanel(settingsPanel));
     audioBtn.addEventListener("click", () => togglePanel(audioPanel));
     subtitleBtn.addEventListener("click", () => togglePanel(subtitlePanel));
@@ -1278,7 +1423,7 @@ function initAmaterasuPlayer() {
       video.setSubtitleDelay?.(subtitleDelay);
       paintSubtitle();
     });
-    subtitlePlainText?.addEventListener("change", () => {
+    subtitleStyled?.addEventListener("change", () => {
       if (activeSubtitle?.embedded) {
         selectSubtitle(activeSubtitle, activeSubtitle.title || activeSubtitle.label || "Subtitles").catch(() => undefined);
       }
@@ -1304,8 +1449,10 @@ function initAmaterasuPlayer() {
         showToast(`Autoplay next ${autoplayNext ? "on" : "off"}`, "list-video");
       });
     } else {
-      autoplayNextBtn.textContent = "Unavailable";
-      autoplayNextBtn.disabled = true;
+      autoplayNextBtn.closest(".am-panel-row").hidden = true;
+    }
+    if (!document.pictureInPictureEnabled && !video.webkitSupportsPresentationMode) {
+      pipBtn.closest(".am-panel-row").hidden = true;
     }
     helpBtn.addEventListener("click", () => toggleHelp(true));
     helpCloseBtn.addEventListener("click", () => toggleHelp(false));
@@ -1317,7 +1464,14 @@ function initAmaterasuPlayer() {
       retryBtn.disabled = true;
       try {
         if (decoderStartup) await decoderStartup;
-        await video.load();
+        if (remux) {
+          // Its media source is spent after an error; open a new one at the same place.
+          const state = { ...playbackState(), autoplay: true };
+          stopRemux();
+          await startRemux(activeAudioIndex, state);
+        } else {
+          await video.load();
+        }
         await video.play();
       } catch (error) {
         console.warn(LOG_PREFIX, "Retry play failed", error);
@@ -1338,7 +1492,8 @@ function initAmaterasuPlayer() {
       const pct = clamp((event.clientX - rect.left) / rect.width, 0, 1);
       const preview = pct * (Number.isFinite(video.duration) ? video.duration : 0);
       progressTooltip.textContent = formatTime(preview);
-      progressTooltip.style.left = `${pct * 100}%`;
+      const edge = progressTooltip.offsetWidth / 2;
+      progressTooltip.style.left = `${clamp(pct * rect.width, edge, rect.width - edge)}px`;
       if (draggingProgress) pendingProgressTime = setProgressFromClientX(event.clientX, false);
     });
     progress.addEventListener("pointerup", (event) => {
@@ -1392,6 +1547,10 @@ function initAmaterasuPlayer() {
         }
       }
     });
+    shell.addEventListener("dblclick", (event) => {
+      if (isTouch || (event.target !== video && event.target.id !== "tap-layer")) return;
+      toggleFullscreen().catch((error) => console.warn(LOG_PREFIX, "Fullscreen failed", error));
+    });
     shell.addEventListener("touchstart", (event) => {
       if (event.touches.length !== 1 || event.target.closest("button, a, input, .am-controls, .am-panel, .am-topbar")) {
         touchState = null;
@@ -1405,6 +1564,9 @@ function initAmaterasuPlayer() {
         lastY: touch.clientY,
         side: touch.clientX < shellRect.left + shellRect.width / 2 ? "left" : "right",
         swiping: false,
+        // Inline, a vertical swipe must keep scrolling the page.
+        gestures: Boolean(document.fullscreenElement || document.webkitFullscreenElement)
+          || document.body.classList.contains("theater-mode"),
         moved: false,
         startVolume: video.volume,
         startBrightness: brightness,
@@ -1415,6 +1577,10 @@ function initAmaterasuPlayer() {
       const touch = event.touches[0];
       const dx = touch.clientX - touchState.startX;
       const dy = touch.clientY - touchState.startY;
+      if (!touchState.gestures) {
+        if (Math.hypot(dx, dy) > 12) touchState.moved = true;
+        return;
+      }
       if (!touchState.swiping && Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx) * 1.2) {
         touchState.swiping = true;
       }
@@ -1468,8 +1634,10 @@ function initAmaterasuPlayer() {
     document.addEventListener("keydown", (event) => {
       if (event.defaultPrevented) return;
       const target = event.target;
-      const typing = target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
-      if (typing) return;
+      const control = target?.tagName === "INPUT" && ["range", "radio", "checkbox"].includes(target.type);
+      const typing = target && !control && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
+      // Sliders and options keep their own keys; other shortcuts still work.
+      if (typing || (control && (event.key === " " || event.key.startsWith("Arrow")))) return;
       if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "d") {
         event.preventDefault();
         toggleStats();
@@ -1522,16 +1690,21 @@ function initAmaterasuPlayer() {
           toggleFullscreen().catch((error) => console.warn(LOG_PREFIX, "Fullscreen failed", error));
           break;
         case "escape":
-          closePanels();
+          if (panels.some((panel) => !panel.hidden)) closePanels();
+          else if (document.body.classList.contains("theater-mode") && !document.fullscreenElement) toggleTheater();
           break;
       }
     });
 
     bindMediaEvents(video);
+    // Rejected sources report on <source>, never on the video.
+    video.querySelector("source")?.addEventListener("error", () => handleMediaError(video));
 
     buildSpeeds();
     applyStoredPrefs();
-    loadTrackInfo();
+    tracksReady = loadTrackInfo();
+    tracksReady.then(checkPlayable);
+    if (video.networkState === 3) handleMediaError(video); // failed before this script loaded
     Array.from(speedGrid.children).forEach((child) => {
       child.classList.toggle("is-active", child.textContent === `${video.playbackRate}x`);
     });
@@ -1555,6 +1728,7 @@ function initAmaterasuPlayer() {
       window.cancelAnimationFrame(rafId);
       window.clearTimeout(idleTimer);
       window.clearTimeout(hideGestureTimer);
+      remux?.request?.abort();
       if (hlsInstance) hlsInstance.destroy();
       if (typeof video.destroy === "function") video.destroy().catch(() => undefined);
     });

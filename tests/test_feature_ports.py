@@ -152,16 +152,18 @@ async def test_expired_and_deleted_links_answer_410(links_db):
 def test_every_route_serving_a_link_checks_its_lifetime():
     tree = ast.parse(WSERVER.read_text(encoding="utf-8"))
     routes = {
-        "media_tracks",
+        "_token_tracks",
         "media_poster",
         "companion_subtitle",
         "embedded_subtitle",
         "watch_media",
         "stream_media",
     }
+    # These two validate their token through the shared helper.
+    through_helper = {"media_tracks", "remux_media"}
     checked = set()
     for node in tree.body:
-        if isinstance(node, ast.AsyncFunctionDef) and node.name in routes:
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in routes | through_helper:
             calls = {
                 call.func.id
                 for call in ast.walk(node)
@@ -169,6 +171,8 @@ def test_every_route_serving_a_link_checks_its_lifetime():
             }
             if "_require_live_link" in calls:
                 checked.add(node.name)
+            if node.name in through_helper:
+                assert "_token_tracks" in calls
     assert checked == routes
 
 
@@ -422,13 +426,24 @@ def plugins(tmp_path, monkeypatch):
 
 def _write_plugin(folder, version="1", body="", command="demo_cmd", extra=""):
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "wzml_plugin.yml").write_text(
+    (folder / "plugin.yml").write_text(
         f"name: demo\nversion: '{version}'\ncommands: [{command}]\n{extra}", encoding="utf-8"
     )
     (folder / "demo.py").write_text(
         f"async def {command}_command(c, m):\n    pass\n{body}", encoding="utf-8"
     )
     return folder
+
+
+def test_plugins_shipping_the_old_manifest_name_still_load(tmp_path):
+    from bot.core.plugin_manager import read_manifest
+
+    root = _write_plugin(tmp_path / "demo", version="2")
+    old = root / "wzml_plugin.yml"
+    old.write_text("name: demo\nversion: '1'\nmin_wzml_version: '1.8.0'\n", encoding="utf-8")
+    assert read_manifest(root).version == "1"  # both present: unchanged priority
+    (root / "plugin.yml").unlink()
+    assert read_manifest(root).min_bot_version == "1.8.0"
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from ..helper.telegram_helper.filters import CustomFilters
 from .config_manager import Config
 
 PKG = "wzplugins"
+# Older plugins ship the wzml_ names; those keep winning when a folder has both.
 MANIFEST_NAMES = ("wzml_plugin.yml", "wzml_plugin.yaml", "plugin.yml", "plugin.yaml")
 NAME_RE = r"^[a-z][a-z0-9_]{1,31}$"
 ACCESS = {
@@ -411,7 +412,7 @@ class PluginManager:
             if any((entry / n).is_file() for n in MANIFEST_NAMES):
                 found.append(entry.name)
             else:
-                LOGGER.warning(f"{entry.name} has no {MANIFEST_NAMES[0]}, skipping it")
+                LOGGER.warning(f"{entry.name} has no plugin.yml, skipping it")
         return found
 
     def disk_manifest(self, name):

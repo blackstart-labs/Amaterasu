@@ -458,11 +458,14 @@ def test_streaming_paths_publish_live_filetolink_metrics():
     assert '"Cache"' in source
     assert source.count("_update_filetolink_transfer(transfer_id, bytes_sent)") == 2
     assert source.count("_finish_filetolink_transfer(transfer_id)") == 2
-    assert source.count("return _FileToLinkStreamingResponse(") == 2
+    assert source.count("return _FileToLinkStreamingResponse(") == 3
+    # On a disconnect the awaited cleanup is cancelled too: free the slot first, then close shielded.
+    cleanup = source[source.index("_release_reserved_stream_clients(reserved_clients)\n") :]
+    assert cleanup.index("CancelScope(shield=True)") < cleanup.index("cache_file.close()")
     assert "response = _FileToLinkStreamingResponse(" in source
 
 
-def test_wzmlx_media_features_are_wired_into_filetolink():
+def test_media_features_are_wired_into_filetolink():
     server = SOURCE_PATH.read_text(encoding="utf-8")
     player = PLAYER_TEMPLATE_PATH.read_text(encoding="utf-8")
     playlist = PLAYLIST_TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -517,10 +520,13 @@ def test_wzmlx_media_features_are_wired_into_filetolink():
     assert "setSubtitleEnabled" in libmedia_js
     assert "return this._run(async () =>" in libmedia_js
     assert (
-        "subtitle.embedded && !subtitlePlainText?.checked && window.AmaterasuLibmediaPlayer"
+        "subtitle.embedded && subtitleStyled?.checked && window.AmaterasuLibmediaPlayer"
         in player_js
     )
-    assert 'id="subtitle-plain-text"' in player_page
+    assert 'id="subtitle-styled"' in player_page
+    assert "loadScript(remuxStreamUrl)" in player_page
+    assert '@app.get("/remux/{token}")' in server
+    assert 'rel="preload" href="{{ tracks_url }}"' in player
     assert "embedded: true" in player_js
     assert "const selectionId = ++subtitleSelectionId" in player_js
     assert "await video.setSubtitleEnabled(false)" in player_js
@@ -555,74 +561,141 @@ def test_wzmlx_media_features_are_wired_into_filetolink():
     assert '"asset_version": _PLAYER_ASSET_VERSION' in server
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("complete", [True, False])
-async def test_track_probe_expands_truncated_prefix_without_caching_failure(complete):
-    requested = []
-    probed = []
-    cache = OrderedDict()
-
-    async def media_prefix(
-        _client_id,
-        _client,
-        _message,
-        _file_size,
-        byte_limit,
-        start=0,
-    ):
-        requested.append((start, byte_limit))
-        return b"x" * (byte_limit - start)
-
-    class FakeProcess:
-        returncode = 0
-
-        async def communicate(self, data):
-            probed.append(len(data))
-            if complete and len(data) == 32:
-                return (
-                    b'{"streams":['
-                    b'{"codec_type":"audio","codec_name":"aac"},'
-                    b'{"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},'
-                    b'{"codec_type":"subtitle","codec_name":"ass"}]}',
-                    b"",
-                )
-            self.returncode = 1
-            return b'{"streams":[]}', b"File ended prematurely"
-
-    async def create_process(*_args, **_kwargs):
-        return FakeProcess()
+def _probe_namespace(process):
+    async def create_process(*args, **_kwargs):
+        process.args = args
+        return process
 
     namespace = {
         "CancelledError": asyncio.CancelledError,
         "LOGGER": logging.getLogger(__name__),
         "PIPE": object(),
         "_FFPROBE_BIN": "ffprobe",
+        "_FFMPEG_INPUT": (),
         "_TRACK_CACHE_LIMIT": 8,
-        "_TRACK_PROBE_INCOMPLETE_ERRORS": ("file ended prematurely", "end of file"),
-        "_TRACK_PROBE_LIMITS": (6, 16, 32),
         "_bounded_cache_put": lambda target, key, value, _limit: target.update({key: value}),
-        "_media_prefix": media_prefix,
-        "_track_probe_cache": cache,
+        "_track_probe_cache": OrderedDict(),
         "_track_title": lambda _stream, index: f"Track {index + 1}",
         "create_subprocess_exec": create_process,
         "json_loads": __import__("json").loads,
         "suppress": suppress,
         "wait_for": asyncio.wait_for,
     }
-    load_functions({"_probe_media_tracks"}, namespace)
-    media = SimpleNamespace(file_unique_id="unique", file_size=40)
+    return load_functions({"_probe_media_tracks", "_mse_type"}, namespace)
 
-    result = await namespace["_probe_media_tracks"](
-        0, object(), object(), -100, 5, media
-    )
 
-    assert requested == [(0, 6), (6, 16), (16, 32)]
-    assert probed == [6, 16, 32]
-    assert result["audio"] == ([{"index": 0, "title": "Track 1", "codec": "aac"}] if complete else [])
-    assert result["subtitle"] == (
-        [{"index": 1, "title": "Track 2", "codec": "ass"}] if complete else []
-    )
-    assert bool(cache) is complete
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_track_probe_reads_by_url_without_caching_failure(complete):
+    class FakeProcess:
+        returncode = 0 if complete else 1
+
+        async def communicate(self):
+            if not complete:
+                return b"{}", b"unreadable"
+            return (
+                b'{"format":{"duration":"61.5","bit_rate":"8000"},"streams":['
+                b'{"index":0,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},'
+                b'{"index":1,"codec_type":"video","codec_name":"h264","profile":"High","level":41},'
+                b'{"codec_type":"audio","codec_name":"ac3"},'
+                b'{"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle"},'
+                b'{"codec_type":"subtitle","codec_name":"ass"}]}',
+                b"",
+            )
+
+    process = FakeProcess()
+    namespace = _probe_namespace(process)
+    result = await namespace["_probe_media_tracks"]("http://127.0.0.1/stream/x", ("k",))
+
+    assert process.args[-1] == "http://127.0.0.1/stream/x"
+    assert bool(namespace["_track_probe_cache"]) is complete
+    if complete:
+        assert result == {
+            "audio": [{"index": 0, "title": "Track 1", "codec": "ac3"}],
+            # The index counts skipped image tracks: ffmpeg's 0:s:N does too.
+            "subtitle": [{"index": 1, "title": "Track 2", "codec": "ass"}],
+            "video": {
+                "index": 1,
+                "codec": "h264",
+                "mse": 'video/mp4; codecs="avc1.640029,mp4a.40.2"',
+            },
+            "duration": 61.5,
+            "bitrate": 8000,
+        }
+    else:
+        assert result == {"audio": [], "subtitle": [], "video": None, "duration": 0, "bitrate": 0}
+
+
+@pytest.mark.asyncio
+async def test_caption_reads_are_paced_after_a_burst_and_close_their_source():
+    from contextlib import aclosing
+
+    waits, closed = [], []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def source():
+        try:
+            for _ in range(5):
+                yield b"x" * 1000
+        finally:
+            closed.append(True)
+
+    namespace = {"aclosing": aclosing, "monotonic": lambda: 0.0, "sleep": sleep}
+    load_functions({"_paced"}, namespace)
+    paced = namespace["_paced"](source(), 100)
+    for _ in range(4):
+        await anext(paced)
+    assert waits == [0, 5, 15]
+    await paced.aclose()
+    assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    ("stream", "codec"),
+    [
+        ({"codec_name": "hevc", "profile": "Main 10", "level": 120}, "hvc1.2.4.L120.B0"),
+        ({"codec_name": "av1", "profile": "Main", "level": 8, "pix_fmt": "yuv420p10le"}, "av01.0.08M.10"),
+        ({"codec_name": "vp9", "profile": "Profile 0", "level": -99}, "vp09.00.51.08"),
+        ({"codec_name": "h264", "profile": "High 10", "level": 41}, ""),
+        ({"codec_name": "mpeg4"}, ""),
+    ],
+)
+def test_mse_type_only_names_video_browsers_can_take(stream, codec):
+    mse_type = load_functions({"_mse_type"}, {})["_mse_type"]
+    assert mse_type(stream) == (f'video/mp4; codecs="{codec},mp4a.40.2"' if codec else "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_ffmpeg_stream_reports_failure_and_always_reaps(fails):
+    spawned = []
+
+    async def create_process(*args, **kwargs):
+        code = "import sys; sys.stdout.write('data'); sys.exit(%d)" % fails
+        spawned.append(await asyncio.create_subprocess_exec(sys.executable, "-c", code, **kwargs))
+        return spawned[0]
+
+    namespace = load_functions({"_stream_ffmpeg"}, {
+        "CancelledError": asyncio.CancelledError, "DEVNULL": subprocess.DEVNULL,
+        "LOGGER": logging.getLogger(__name__), "PIPE": subprocess.PIPE, "_FFMPEG_BIN": "ffmpeg",
+        "create_subprocess_exec": create_process, "create_task": asyncio.create_task,
+        "suppress": suppress,
+    })
+    chunks = []
+
+    async def drain():
+        async for chunk in namespace["_stream_ffmpeg"]("-x"):
+            chunks.append(chunk)
+
+    if fails:
+        with pytest.raises(OSError):
+            await drain()
+    else:
+        await drain()
+    assert b"".join(chunks) == b"data"
+    assert spawned[0].returncode == int(fails)
 
 
 def test_media_feature_caches_are_bounded_by_entries_and_bytes():

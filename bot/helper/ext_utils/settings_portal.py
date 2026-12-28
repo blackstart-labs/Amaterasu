@@ -51,7 +51,9 @@ def _portable(name, value):
 
 class SettingsPortal:
     VERSION = 1
-    KIND = "wzmlx-user-settings"
+    KIND = "amaterasu-user-settings"
+    # Exports made before the rename must still import.
+    KINDS_READ = (KIND, "wzmlx-user-settings")
     MAX_BYTES = 512 * 1024
     FILE_BACKED = frozenset(
         (
@@ -109,7 +111,7 @@ class SettingsPortal:
             record = loads(raw)
         except Exception:
             raise PortalError("That file is not a settings export") from None
-        if not isinstance(record, dict) or record.get("kind") != cls.KIND:
+        if not isinstance(record, dict) or record.get("kind") not in cls.KINDS_READ:
             raise PortalError("That file is not a settings export")
         version = record.get("v")
         if not isinstance(version, int):

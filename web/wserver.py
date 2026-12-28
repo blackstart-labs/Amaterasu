@@ -3,6 +3,7 @@ import re
 from asyncio import (
     CancelledError,
     Lock,
+    Semaphore,
     create_subprocess_exec,
     create_task,
     current_task,
@@ -12,7 +13,7 @@ from asyncio import (
     wait_for,
 )
 from collections import OrderedDict
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from importlib import import_module
@@ -23,7 +24,7 @@ from pathlib import Path
 from re import compile as re_compile
 from secrets import token_urlsafe
 from shutil import which
-from subprocess import PIPE
+from subprocess import DEVNULL, PIPE
 from time import monotonic, time as wall_time
 from urllib.parse import quote, urlencode, urlparse
 
@@ -33,7 +34,7 @@ from aiohttp.client_exceptions import ClientError
 from aioqbt.client import create_client
 from aioqbt.exc import AQError
 from anyio import CancelScope
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -2599,8 +2600,6 @@ def _day_cache_control(record) -> str:
     return f"private, max-age={min(86400, left)}"
 
 
-_TRACK_PROBE_LIMITS = (6 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024)
-_TRACK_PROBE_INCOMPLETE_ERRORS = ("file ended prematurely", "end of file")
 _TRACK_CACHE_LIMIT = 128
 _POSTER_CACHE_LIMIT = 64
 _POSTER_MAX_BYTES = 2 * 1024 * 1024
@@ -2611,6 +2610,11 @@ _SUBTITLE_CACHE_MAX_BYTES = 6 * 1024 * 1024
 _SUBTITLE_CACHE_TOTAL_MAX_BYTES = 48 * 1024 * 1024
 _FFMPEG_BIN = which("ffmpeg") or "/usr/bin/ffmpeg"
 _FFPROBE_BIN = which("ffprobe") or "/usr/bin/ffprobe"
+# ffmpeg reads the media through our own /stream route, so it can seek and only
+# fetches the parts it needs. A paused viewer stalls it; reconnect covers that.
+_FFMPEG_INPUT = ("-rw_timeout", "60000000", "-reconnect", "1")
+# Each viewer on a remuxed stream (paused ones too) holds one ffmpeg process.
+_remux_slots = Semaphore(8)
 _DEFAULT_POSTER_PATH = Path(__file__).parent / "static" / "images" / "amaterasu-cover.jpg"
 try:
     _DEFAULT_POSTER_BYTES = _DEFAULT_POSTER_PATH.read_bytes()
@@ -3429,131 +3433,94 @@ def _bounded_bytes_cache_put(
         total -= len(removed)
 
 
-async def _media_prefix(
-    client_id,
-    client,
-    message,
-    file_size: int,
-    byte_limit: int,
-    start: int = 0,
-) -> bytes:
-    if file_size <= 0:
-        return b""
-    end = min(int(file_size), int(byte_limit)) - 1
-    if start > end:
-        return b""
-    parts = []
-    async for chunk in _iter_telegram_range(
-        client_id,
-        client,
-        message,
-        start,
-        end,
-        file_size,
-    ):
-        parts.append(chunk)
-    return b"".join(parts)
+def _mse_type(stream: dict) -> str:
+    """Media Source type for a stream-copied video track; "" if browsers cannot take it."""
+    codec = str(stream.get("codec_name") or "")
+    profile = str(stream.get("profile") or "")
+    level = int(stream.get("level") or 0)
+    deep = "10" in str(stream.get("pix_fmt") or "")
+    video = ""
+    if codec == "h264":
+        idc = {"Constrained Baseline": "42E0", "Baseline": "42E0", "Main": "4D40", "High": "6400"}
+        if profile in idc and level > 0:
+            video = f"avc1.{idc[profile]}{level:02X}"
+    elif codec == "hevc" and level > 0:
+        video = {"Main": f"hvc1.1.6.L{level}.B0", "Main 10": f"hvc1.2.4.L{level}.B0"}.get(profile, "")
+    elif codec == "av1" and profile == "Main":
+        video = f"av01.0.{level if level >= 0 else 8:02d}M.{'10' if deep else '08'}"
+    elif codec == "vp9" and profile in {"Profile 0", "Profile 2"}:
+        video = "vp09.02.51.10" if deep else "vp09.00.51.08"
+    return f'video/mp4; codecs="{video},mp4a.40.2"' if video else ""
 
 
-async def _probe_media_tracks(
-    client_id,
-    client,
-    message,
-    chat_id,
-    message_id: int,
-    media,
-) -> dict:
-    unique_id = str(getattr(media, "file_unique_id", "") or "")
-    cache_key = (str(chat_id), int(message_id), unique_id)
+def _loopback_stream_url(request: Request, token: str) -> str:
+    host, port = request.scope["server"]
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}/stream/{token}?disposition=inline"
+
+
+async def _paced(chunks, rate: float):
+    """Send 15 seconds' worth at once, then hold `rate` bytes per second."""
+    started = monotonic()
+    sent = 0
+    async with aclosing(chunks):
+        async for chunk in chunks:
+            yield chunk
+            sent += len(chunk)
+            await sleep(max(sent / rate - 15 - (monotonic() - started), 0))
+
+
+async def _probe_media_tracks(source: str, cache_key: tuple) -> dict:
     cached = _track_probe_cache.get(cache_key)
     if cached is not None:
         _track_probe_cache.move_to_end(cache_key)
         return cached
 
-    file_size = int(getattr(media, "file_size", 0) or 0)
-    if file_size <= 0:
-        return {"audio": [], "subtitle": []}
-
-    prefix = bytearray()
-    streams = []
-    incomplete = False
-    for byte_limit in _TRACK_PROBE_LIMITS:
-        target_size = min(file_size, byte_limit)
-        prefix.extend(
-            await _media_prefix(
-                client_id,
-                client,
-                message,
-                file_size,
-                target_size,
-                len(prefix),
-            )
+    empty = {"audio": [], "subtitle": [], "video": None, "duration": 0, "bitrate": 0}
+    try:
+        process = await create_subprocess_exec(
+            _FFPROBE_BIN,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+            *_FFMPEG_INPUT,
+            source,
+            stdout=PIPE,
+            stderr=PIPE,
         )
-        if not prefix:
-            return {"audio": [], "subtitle": []}
+    except FileNotFoundError:
+        LOGGER.warning("FileToLink track probing unavailable: ffprobe not found")
+        return empty
 
-        try:
-            process = await create_subprocess_exec(
-                _FFPROBE_BIN,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-print_format",
-                "json",
-                "-show_streams",
-                "-",
-                stdin=PIPE,
-                stdout=PIPE,
-                stderr=PIPE,
-            )
-        except FileNotFoundError:
-            LOGGER.warning("FileToLink track probing unavailable: ffprobe not found")
-            return {"audio": [], "subtitle": []}
-
-        try:
-            stdout, stderr = await wait_for(
-                process.communicate(bytes(prefix)), timeout=45
-            )
-        except CancelledError:
-            with suppress(ProcessLookupError):
-                process.kill()
-            with suppress(CancelledError, Exception):
-                await process.wait()
+    try:
+        stdout, stderr = await wait_for(process.communicate(), timeout=45)
+    except BaseException as error:
+        with suppress(ProcessLookupError):
+            process.kill()
+        with suppress(CancelledError, Exception):
+            await process.wait()
+        if not isinstance(error, Exception):
             raise
-        except Exception as error:
-            with suppress(ProcessLookupError):
-                process.kill()
-            with suppress(CancelledError, Exception):
-                await process.wait()
-            LOGGER.warning("FileToLink track probe failed: %s", error)
-            return {"audio": [], "subtitle": []}
+        LOGGER.warning("FileToLink track probe failed: %s", error)
+        return empty
 
-        error_text = stderr.decode("utf-8", errors="replace") if stderr else ""
-        if process.returncode not in (0, None) and error_text:
-            LOGGER.debug("FileToLink ffprobe output: %s", error_text[-600:])
-        try:
-            streams = json_loads(stdout).get("streams", [])
-        except (TypeError, ValueError):
-            streams = []
-
-        incomplete = (
-            not streams
-            and len(prefix) < file_size
-            and any(
-                marker in error_text.lower()
-                for marker in _TRACK_PROBE_INCOMPLETE_ERRORS
-            )
-        )
-        if not incomplete:
-            break
+    if process.returncode not in (0, None) and stderr:
         LOGGER.debug(
-            "FileToLink track probe needs more data: %s/%s bytes",
-            len(prefix),
-            file_size,
+            "FileToLink ffprobe output: %s",
+            stderr.decode("utf-8", errors="replace")[-600:],
         )
+    try:
+        info = json_loads(stdout)
+    except (TypeError, ValueError):
+        info = {}
+    streams = info.get("streams") or []
 
     audio = []
     subtitles = []
+    video = None
     subtitle_index = 0
     unsupported_subtitle_codecs = {
         "dvd_subtitle",
@@ -3562,33 +3529,75 @@ async def _probe_media_tracks(
     }
     for stream in streams:
         kind = stream.get("codec_type")
+        codec = str(stream.get("codec_name") or "").lower()
         if kind == "audio":
             index = len(audio)
-            audio.append(
-                {
-                    "index": index,
-                    "title": _track_title(stream, index),
-                    "codec": str(stream.get("codec_name") or "").lower(),
-                }
-            )
+            audio.append({"index": index, "title": _track_title(stream, index), "codec": codec})
         elif kind == "subtitle":
             index = subtitle_index
             subtitle_index += 1
-            codec = str(stream.get("codec_name") or "").lower()
             if codec in unsupported_subtitle_codecs:
                 continue
-            subtitles.append(
-                {
-                    "index": index,
-                    "title": _track_title(stream, index),
-                    "codec": codec,
-                }
-            )
+            subtitles.append({"index": index, "title": _track_title(stream, index), "codec": codec})
+        elif (
+            kind == "video"
+            and video is None
+            and not (stream.get("disposition") or {}).get("attached_pic")
+        ):
+            video = {"index": stream.get("index", 0), "codec": codec, "mse": _mse_type(stream)}
 
-    result = {"audio": audio, "subtitle": subtitles}
-    if streams or not incomplete:
+    if video and not audio:
+        video["mse"] = video["mse"].replace(",mp4a.40.2", "")
+    container = info.get("format") or {}
+    try:
+        duration = float(container.get("duration") or 0)
+        bitrate = int(container.get("bit_rate") or 0)
+    except ValueError:
+        duration = bitrate = 0
+    result = {
+        "audio": audio, "subtitle": subtitles, "video": video,
+        "duration": duration, "bitrate": bitrate,
+    }
+    if streams:
         _bounded_cache_put(_track_probe_cache, cache_key, result, _TRACK_CACHE_LIMIT)
     return result
+
+
+async def _token_tracks(request: Request, token: str) -> dict:
+    """Validate a player token, then probe its media (cached)."""
+    chat_id, message_id = _decode_stream_route_token(token)
+    await _require_live_link(chat_id, message_id)
+    client_id, _, message = await get_message_with_stream_client(chat_id, message_id)
+    _release_stream_load(client_id)  # the loopback request takes its own slot
+    unique_id = str(getattr(get_media(message), "file_unique_id", "") or "")
+    return await _probe_media_tracks(
+        _loopback_stream_url(request, token),
+        (str(chat_id), int(message_id), unique_id),
+    )
+
+
+async def _stream_ffmpeg(*args):
+    """Yield ffmpeg's stdout. A failure aborts the response so the player notices."""
+    process = await create_subprocess_exec(
+        _FFMPEG_BIN, "-hide_banner", "-loglevel", "error", *args, "pipe:1",
+        stdin=DEVNULL, stdout=PIPE, stderr=PIPE,
+    )
+    stderr_reader = create_task(process.stderr.read())
+    try:
+        while chunk := await process.stdout.read(64 * 1024):
+            yield chunk
+        if await process.wait():
+            detail = (await stderr_reader).decode("utf-8", errors="replace")[-600:]
+            LOGGER.warning("FileToLink ffmpeg stream failed: %s", detail)
+            raise OSError("ffmpeg stream failed")
+    finally:
+        with suppress(ProcessLookupError):
+            process.kill()
+        stderr_reader.cancel()
+        with suppress(CancelledError, Exception):
+            await stderr_reader
+        with suppress(CancelledError, Exception):
+            await process.wait()
 
 
 async def _subtitle_to_vtt(data: bytes) -> bytes:
@@ -3912,45 +3921,67 @@ async def stream_options(path: str = ""):
 
 
 @app.get("/api/tracks/{token}")
-async def media_tracks(token: str):
-    chat_id, message_id = _decode_stream_route_token(token)
-    await _require_live_link(chat_id, message_id)
-    client_id, client, message = await get_message_with_stream_client(
-        chat_id,
-        message_id,
-    )
+async def media_tracks(token: str, request: Request):
     try:
-        media = get_media(message)
-        tracks = await _probe_media_tracks(
-            client_id,
-            client,
-            message,
-            chat_id,
-            message_id,
-            media,
-        )
-        result = {
-            "audio": list(tracks.get("audio") or []),
-            "subtitle": [],
-        }
-        for subtitle in tracks.get("subtitle") or []:
-            item = dict(subtitle)
-            item["url"] = f"/subs/{token}/{item['index']}.vtt"
-            result["subtitle"].append(item)
-        return JSONResponse(
-            result,
-            headers={"Cache-Control": "private, max-age=3600"},
-        )
+        tracks = await _token_tracks(request, token)
+    except HTTPException:
+        raise
     except Exception as error:
-        LOGGER.warning(
-            "FileToLink track discovery failed for %s/%s: %s",
-            chat_id,
-            message_id,
-            error,
-        )
+        LOGGER.warning("FileToLink track discovery failed: %s", error)
         return JSONResponse({"audio": [], "subtitle": []})
-    finally:
-        _release_stream_load(client_id)
+    result = {
+        **tracks,
+        "subtitle": [
+            {**item, "url": f"/subs/{token}/{item['index']}.vtt"}
+            for item in tracks["subtitle"]
+        ],
+    }
+    # A failed probe must stay retryable, so only real results are cached.
+    cacheable = tracks["audio"] or tracks["video"]
+    return JSONResponse(
+        result,
+        headers={"Cache-Control": "private, max-age=3600" if cacheable else "no-store"},
+    )
+
+
+@app.get("/remux/{token}")
+async def remux_media(
+    token: str,
+    request: Request,
+    audio: int = Query(0, ge=0, le=31),
+    t: float = Query(0, ge=0, le=10**6, allow_inf_nan=False),
+):
+    """Fragmented MP4 from second `t`: the original video with one audio track as
+    AAC. Lets browsers play any audio track or codec with their own video decoder."""
+    tracks = await _token_tracks(request, token)
+    video = tracks["video"] or {}
+    if not video.get("mse") or audio >= max(len(tracks["audio"]), 1):
+        raise HTTPException(status_code=422, detail="This media cannot be remuxed")
+    if _remux_slots.locked():
+        raise HTTPException(status_code=503, detail="Too many converted streams are active")
+    args = [
+        "-analyzeduration", "1000000", "-ss", f"{t:.3f}", "-copyts", *_FFMPEG_INPUT,
+        "-i", _loopback_stream_url(request, token),
+        "-map", f"0:{video['index']}", "-map", f"0:a:{audio}?",
+        "-map_metadata", "-1", "-map_chapters", "-1", "-c:v", "copy",
+        *(("-tag:v", "hvc1") if video["codec"] == "hevc" else ()),
+        "-c:a", "aac", "-ac", "2", "-b:a", "192k", "-af", "aresample=async=1000",
+        # delay_moov + frag_discont keep the source timestamps, so a restarted
+        # stream lands at the right place on the player's timeline.
+        "-movflags", "empty_moov+default_base_moof+delay_moov+frag_discont",
+        "-avoid_negative_ts", "make_non_negative", "-frag_duration", "500000", "-f", "mp4",
+    ]
+
+    async def body():
+        async with _remux_slots, aclosing(_stream_ffmpeg(*args)) as output:
+            async for chunk in output:
+                yield chunk
+
+    return _FileToLinkStreamingResponse(
+        body(),
+        media_type="video/mp4",
+        headers={"Cache-Control": "no-store", **CORS_HEADERS},
+    )
 
 
 @app.get("/poster/{token}")
@@ -4074,7 +4105,13 @@ async def companion_subtitle(token: str):
 
 
 @app.get("/subs/{token}/{track_index}.vtt")
-async def embedded_subtitle(token: str, track_index: int):
+async def embedded_subtitle(
+    token: str,
+    track_index: int,
+    request: Request,
+    t: float = Query(0, ge=0, le=10**6, allow_inf_nan=False),
+):
+    """WebVTT for one embedded track, sent as it is read, starting at second `t`."""
     if track_index < 0 or track_index > 31:
         raise HTTPException(status_code=404, detail="Subtitle track does not exist")
     chat_id, message_id = _decode_stream_route_token(token)
@@ -4089,120 +4126,35 @@ async def embedded_subtitle(token: str, track_index: int):
             headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
         )
 
-    client_id, client, message = await get_message_with_stream_client(
-        chat_id,
-        message_id,
-    )
-    try:
-        media = get_media(message)
-        file_size = int(getattr(media, "file_size", 0) or 0)
-        if file_size <= 0:
-            raise HTTPException(status_code=404, detail="Media size is unavailable")
-        process = await create_subprocess_exec(
-            _FFMPEG_BIN,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-threads",
-            "1",
-            "-i",
-            "pipe:0",
-            "-map",
-            f"0:s:{track_index}",
-            "-vn",
-            "-an",
-            "-f",
-            "webvtt",
-            "-flush_packets",
-            "1",
-            "pipe:1",
-            stdin=PIPE,
-            stdout=PIPE,
-            stderr=PIPE,
-        )
-    except FileNotFoundError as error:
-        _release_stream_load(client_id)
-        raise HTTPException(status_code=503, detail="FFmpeg is unavailable") from error
-    except BaseException:
-        # Includes CancelledError from a client disconnect; without this the
-        # stream-load slot was never released.
-        _release_stream_load(client_id)
-        raise
+    # As bytes per second, the bitrate is 8x playback speed: captions stay early
+    # without starving the video. (ffmpeg 8.0's own -readrate drops captions to 1x.)
+    pace = (await _token_tracks(request, token))["bitrate"]
+    args = [
+        "-threads", "1", "-ss", f"{t:.3f}", "-copyts", *_FFMPEG_INPUT,
+        "-i", f"{_loopback_stream_url(request, token)}&pace={pace}",
+        "-map", f"0:s:{track_index}", "-f", "webvtt", "-flush_packets", "1",
+    ]
 
-    async def feed_media():
-        try:
-            async for chunk in _iter_telegram_range(
-                client_id,
-                client,
-                message,
-                0,
-                file_size - 1,
-                file_size,
-            ):
-                process.stdin.write(chunk)
-                await process.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            with suppress(Exception):
-                process.stdin.close()
-
-    async def subtitle_generator():
-        feeder = create_task(feed_media())
-        stderr_reader = create_task(process.stderr.read())
-        captured = []
-        captured_size = 0
-        try:
-            while True:
-                chunk = await process.stdout.read(64 * 1024)
-                if not chunk:
-                    break
-                if captured_size <= _SUBTITLE_CACHE_MAX_BYTES:
-                    captured_size += len(chunk)
-                    if captured_size <= _SUBTITLE_CACHE_MAX_BYTES:
-                        captured.append(chunk)
-                    else:
-                        captured.clear()
+    async def body():
+        captured = bytearray()
+        async with aclosing(_stream_ffmpeg(*args)) as output:
+            async for chunk in output:
+                if len(captured) <= _SUBTITLE_CACHE_MAX_BYTES:
+                    captured += chunk
                 yield chunk
-            with suppress(Exception):
-                await feeder
-            try:
-                return_code = await wait_for(process.wait(), timeout=10)
-            except Exception:
-                return_code = None
-            stderr = await stderr_reader
-            if return_code == 0 and captured:
-                _bounded_bytes_cache_put(
-                    _subtitle_cache,
-                    cache_key,
-                    b"".join(captured),
-                    _SUBTITLE_CACHE_LIMIT,
-                    _SUBTITLE_CACHE_TOTAL_MAX_BYTES,
-                )
-            elif stderr:
-                LOGGER.warning(
-                    "FileToLink subtitle extraction failed: %s",
-                    stderr.decode("utf-8", errors="replace")[-600:],
-                )
-        finally:
-            with suppress(ProcessLookupError):
-                process.kill()
-            if not feeder.done():
-                feeder.cancel()
-            if not stderr_reader.done():
-                stderr_reader.cancel()
-            with suppress(CancelledError, Exception):
-                await feeder
-            with suppress(CancelledError, Exception):
-                await stderr_reader
-            with suppress(CancelledError, Exception):
-                await process.wait()
-            _release_stream_load(client_id)
+        if t == 0 and len(captured) <= _SUBTITLE_CACHE_MAX_BYTES:
+            _bounded_bytes_cache_put(
+                _subtitle_cache,
+                cache_key,
+                bytes(captured),
+                _SUBTITLE_CACHE_LIMIT,
+                _SUBTITLE_CACHE_TOTAL_MAX_BYTES,
+            )
 
     return _FileToLinkStreamingResponse(
-        subtitle_generator(),
+        body(),
         media_type="text/vtt; charset=utf-8",
-        headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
+        headers={"Cache-Control": "no-store", **CORS_HEADERS},
     )
 
 
@@ -4440,7 +4392,11 @@ async def watch_media(chat_id: str, message_id: int, request: Request, filename:
 @app.api_route("/stream/{token}", methods=["GET", "HEAD"])
 async def stream_media_token(token: str, request: Request):
     chat_id, message_id = _decode_stream_route_token(token)
-    return await stream_media(str(chat_id), message_id, request, filename=token)
+    response = await stream_media(str(chat_id), message_id, request, filename=token)
+    pace = request.query_params.get("pace", "")
+    if re.fullmatch(r"[1-9]\d{0,11}", pace) and isinstance(response, StreamingResponse):
+        response.body_iterator = _paced(response.body_iterator, int(pace))
+    return response
 
 
 @app.api_route("/dl/{token}", methods=["GET", "HEAD"])
@@ -4842,20 +4798,22 @@ async def stream_media(chat_id: str, message_id: int, request: Request, filename
                 )
                 raise
             finally:
-                if go_stream is not None:
-                    with suppress(Exception):
-                        await go_stream.aclose()
-                if cache_file is not None:
-                    with suppress(Exception):
-                        await cache_file.close()
+                if transfer_id is not None:
+                    _finish_filetolink_transfer(transfer_id)
+                _release_reserved_stream_clients(reserved_clients)
+                # A disconnect cancels every await here too, which would skip the rest.
+                with CancelScope(shield=True):
+                    if go_stream is not None:
+                        with suppress(Exception):
+                            await go_stream.aclose()
+                    if cache_file is not None:
+                        with suppress(Exception):
+                            await cache_file.close()
                 _finish_progressive_cache(
                     cache_reservation,
                     file_size,
                     cache_complete,
                 )
-                if transfer_id is not None:
-                    _finish_filetolink_transfer(transfer_id)
-                _release_reserved_stream_clients(reserved_clients)
                 
         return _FileToLinkStreamingResponse(
             stream_generator(),

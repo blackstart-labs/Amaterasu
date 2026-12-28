@@ -1,8 +1,8 @@
 """Adaptive Telegram range streaming for FileToLink.
 
-This is a compatibility-focused port of WZML-X's streaming pipeline.  It uses
-WZGram's existing media-session pool, so Amaterasu keeps one source of truth
-for authentication, connection lifecycle, and WarpCrypto acceleration.
+The pipeline uses WZGram's existing media-session pool, so Amaterasu keeps one
+source of truth for authentication, connection lifecycle, and WarpCrypto
+acceleration.
 """
 
 from asyncio import (
@@ -80,7 +80,7 @@ class _ClientState:
 
 
 def build_profile(kind: str, concurrency: int, prefetch: int) -> StreamProfile:
-    """Build bounded WZML-X-style playback and bulk transfer profiles."""
+    """Build bounded playback and bulk transfer profiles."""
     concurrency = min(max(int(concurrency or 1), 1), 32)
     prefetch = min(max(int(prefetch or 1), 1), concurrency)
     if kind == "bulk":

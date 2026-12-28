@@ -2391,7 +2391,7 @@ The **Export** and **Import** buttons on the main `/usetting` page move your per
 
 ### Plugin Marketplace
 
-`/plugins` opens the plugin manager. A plugin is a folder with a `wzml_plugin.yml` manifest and its Python files. See [plugins/README.md](plugins/README.md) for the format.
+`/plugins` opens the plugin manager. A plugin is a folder with a `plugin.yml` manifest and its Python files. See [plugins/README.md](plugins/README.md) for the format.
 
 - **Install** from a `.zip` upload, a GitHub repository, or a plugin index (the official one plus `PLUGIN_INDEXES`).
 - **Safe extraction:** archives with path traversal, absolute paths or links are refused, and archive size, unpacked size and file count are limited.

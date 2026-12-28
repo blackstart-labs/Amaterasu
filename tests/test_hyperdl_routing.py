@@ -1589,7 +1589,7 @@ def test_extract_password_after_link_is_parsed():
     assert args["-e"] == "password"
 
 
-def test_extract_password_keeps_wzmlx_compatible_spaces_until_next_option():
+def test_extract_password_keeps_spaces_until_next_option():
     args = extract_args()
     load_extract_parser()(
         "https://example.com/file.rar -e multi word password -n release".split(),

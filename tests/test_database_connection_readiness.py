@@ -60,7 +60,7 @@ def test_startup_preserves_credentials_when_database_is_unavailable():
     database = SimpleNamespace(
         connect=AsyncMock(),
         db=None,
-        migrate_from_wzmlx=AsyncMock(),
+        migrate_legacy_database=AsyncMock(),
     )
     remove_tree = AsyncMock()
     namespace = {
@@ -73,7 +73,7 @@ def test_startup_preserves_credentials_when_database_is_unavailable():
     load_settings = load_definition("bot/core/startup.py", "load_settings", namespace)
     run(load_settings())
     database.connect.assert_awaited_once()
-    database.migrate_from_wzmlx.assert_not_awaited()
+    database.migrate_legacy_database.assert_not_awaited()
     remove_tree.assert_not_awaited()
 
 

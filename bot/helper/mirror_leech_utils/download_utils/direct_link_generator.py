@@ -2336,7 +2336,7 @@ def fembed(link):
     Returns the highest-quality (last) direct MP4 URL. The caller
     (aria2) downloads it as a normal HTTP file.
 
-    Implemented without the lk21 dependency that WZML-X uses — this
+    Implemented without the lk21 dependency — this
     avoids adding a git+https requirement to requirements.txt.
     """
     raw = urlparse(link)

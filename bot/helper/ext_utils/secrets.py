@@ -1,7 +1,7 @@
 """Per-deployment secret material for HMAC salts and web secret.
 
 This module replaces the previously hardcoded cross-deployment salts
-(``b"wzmlx_v3_..."``) that were identical across every Amaterasu install.
+that were identical across every Amaterasu install.
 An attacker who read the public source could compute PINs, service passwords,
 and MongoDB partition names for any deployment.
 
@@ -22,7 +22,7 @@ Migration note for operators:
     means the bot will see an "empty" database on first boot — run the
     migration helper (``python -m bot.helper.ext_utils.secrets migrate``)
     to copy data from the old partition to the new one. Alternatively,
-    set ``AMATERASU_DB_PARTITION_SALT=wzmlx_v3_db_partition_salt`` to
+    set ``AMATERASU_DB_PARTITION_SALT`` to ``_LEGACY_DB_PARTITION_SALT`` to
     preserve the old partition name.
 """
 
@@ -225,7 +225,7 @@ def _main_migrate():
     print("Not implemented in this pass. Manual migration steps:")
     print("1. Set AMATERASU_DB_PARTITION_SALT to the new value")
     print("2. Compute old partition: python -c \\")
-    print("   \"from hashlib import sha256; print('p_' + sha256(b'wzmlx_v3_db_partition_salt' + b'<bot_id>').hexdigest()[:24])\"")
+    print(f"   \"from hashlib import sha256; print('p_' + sha256({_LEGACY_DB_PARTITION_SALT!r} + b'<bot_id>').hexdigest()[:24])\"")
     print("3. Compute new partition: same but with the new salt")
     print("4. In MongoDB: db.users.copyTo('p_<new>') etc. for each collection")
 

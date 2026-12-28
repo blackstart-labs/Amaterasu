@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ file_name }} — Amaterasu{% endblock %}
+{% block head %}{% if tracks_url %}<link rel="preload" href="{{ tracks_url }}" as="fetch" crossorigin="anonymous" />{% endif %}{% endblock %}
 {% block page %}player{% endblock %}
 {% block page_data %}{{ {
   "file_name": file_name|default(""),

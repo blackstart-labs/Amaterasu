@@ -128,6 +128,11 @@ def test_settings_export_skips_blocked_fields_and_import_refuses_them(monkeypatc
     with pytest.raises(BadPassphrase):
         run(SettingsPortal.restore(UID, blob, "nope"))
 
+    # Files exported before the format was renamed still import.
+    old = blob.replace(SettingsPortal.KIND.encode(), SettingsPortal.KINDS_READ[1].encode())
+    assert old != blob
+    assert run(SettingsPortal.restore(UID, old, "export pass"))[0] == 1
+
     # A crafted export carrying privileged fields must not grant them.
     record, _ = run(
         SessionCrypt.seal(

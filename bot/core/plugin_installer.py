@@ -149,7 +149,7 @@ def find_plugin_roots(folder):
                 queue.append((child, depth + 1))
     if not found:
         raise InstallError(
-            "no wzml_plugin.yml found in the archive; a plugin must ship a manifest"
+            "no plugin.yml found in the archive; a plugin must ship a manifest"
         )
     return found
 

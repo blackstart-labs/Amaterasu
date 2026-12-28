@@ -143,7 +143,7 @@ async def load_settings():
     for p in ["thumbnails", "tokens", "rclone"]:
         if await aiopath.exists(p):
             await rmtree(p, ignore_errors=True)
-    await database.migrate_from_wzmlx()
+    await database.migrate_legacy_database()
     if database.db is not None:
         if TgClient.PARTITION:
             PART = str(TgClient.PARTITION)

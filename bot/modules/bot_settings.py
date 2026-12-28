@@ -247,7 +247,7 @@ DEFAULT_DESP = {
     "HELPER_TOKENS": "Space-separated helper bot tokens used by HyperDL and HyperUP.",
     "USE_HELPER_BOTS_FOR_FILETOLINK": "Also use HELPER_TOKENS as FileToLink stream workers. Helpers must be able to read the effective BIN channel. Default: True.",
     "FILETOLINK_ADAPTIVE_STREAMING": (
-        "Use the WZML-X adaptive MTProto range engine with automatic fallback "
+        "Use the adaptive MTProto range engine with automatic fallback "
         "to WZGram streaming. Default: True."
     ),
     "FILETOLINK_GETFILE_CONCURRENCY": "Maximum concurrent Telegram GetFile requests per FileToLink stream bot. Valid range: 1-32. Default: 8.",

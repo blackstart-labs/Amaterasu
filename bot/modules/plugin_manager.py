@@ -177,7 +177,7 @@ async def build_menu(user_id, view="main", arg=""):
             rows = [
                 ("Looked In", f"<code>{manager.plugins_dir}</code>"),
                 ("Folder Exists", str(manager.plugins_dir.is_dir())),
-                ("Needs", "a subfolder holding <code>wzml_plugin.yml</code>"),
+                ("Needs", "a subfolder holding <code>plugin.yml</code>"),
             ]
             return (
                 _wz(
@@ -412,7 +412,7 @@ async def build_menu(user_id, view="main", arg=""):
             style=ButtonStyle.DANGER,
         )
         rows = [
-            ("Needs", "a folder with <code>wzml_plugin.yml</code>"),
+            ("Needs", "a folder with <code>plugin.yml</code>"),
             ("Accepts", "a .zip upload, or <code>owner/repo</code>"),
             ("Limit", f"{MAX_ARCHIVE // (1024 * 1024)} MB"),
         ]
@@ -992,7 +992,7 @@ async def edit_plugins_menu(client, query):
 
     if action == "upload":
         await query.answer()
-        rows = [("Send", "a .zip of the plugin folder"), ("Needs", "wzml_plugin.yml")]
+        rows = [("Send", "a .zip of the plugin folder"), ("Needs", "plugin.yml")]
         return await _ask(client, query, _wz("Upload a Plugin", rows), _on_upload)
 
     if action == "github":
