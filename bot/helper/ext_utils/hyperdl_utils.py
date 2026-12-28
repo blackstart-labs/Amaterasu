@@ -43,6 +43,7 @@ from ... import LOGGER
 from ...core.config_manager import Config
 from ...core.tg_client import TgClient, resilient_tg_operation
 from ..telegram_helper.tg_transfer import MB, HypertgTransfer, _download_pacer
+from .mem_guard import budget
 
 _load_lock = Lock()
 
@@ -451,15 +452,18 @@ class HypertgDownload(HypertgTransfer):
                         my_sess = await self._get_session(idx, current_dc)
                     cdn = self._cdn_info.get(idx)
                     if cdn:
-                        chunk = await self._cdnpull(idx, cdn, off, csz)
+                        async with budget.hold(csz):
+                            chunk = await self._cdnpull(idx, cdn, off, csz)
                         if chunk is not None:
                             return s, off, chunk
-                    result = await self._do_req(my_sess, self.clients[idx], my_loc, off, csz, attempt)
+                    async with budget.hold(csz):
+                        result = await self._do_req(my_sess, self.clients[idx], my_loc, off, csz, attempt)
                     if isinstance(result, tuple):
                         _, dc_or_ref = result
                         if isinstance(dc_or_ref, dict):
                             self._cdn_info[idx] = dc_or_ref
-                            chunk = await self._cdnpull(idx, dc_or_ref, off, csz)
+                            async with budget.hold(csz):
+                                chunk = await self._cdnpull(idx, dc_or_ref, off, csz)
                             if chunk is not None:
                                 return s, off, chunk
                             self._cdn_info.pop(idx, None)
@@ -550,8 +554,12 @@ class HypertgDownload(HypertgTransfer):
                     failed_offsets.add(offset)
                     write_errors += 1
 
+        async def _held_write(offset, chunk):
+            async with budget.hold(len(chunk)):
+                await _write(offset, chunk)
+
         async def _schedule_write(offset, chunk):
-            task = create_task(_write(offset, chunk))
+            task = create_task(_held_write(offset, chunk))
             write_tasks[task] = _failed_offset(offset)
             _reap_writes()
             while len(write_tasks) >= max_writes:

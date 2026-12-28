@@ -3,15 +3,22 @@ import re
 import xml.etree.ElementTree as ET
 from niquests import AsyncSession
 from html import escape
-from urllib.parse import quote
-from pyrogram.enums import ButtonStyle
+from urllib.parse import quote, urljoin, urlsplit
+from uuid import uuid4
 
-from .. import LOGGER, bot_loop
+from aiofiles import open as aiopen
+from aiofiles.os import makedirs, path as aiopath, remove
+from pyrogram.enums import ButtonStyle
+from pyrogram.types import Message
+
+from .. import DOWNLOAD_DIR, LOGGER
 from ..core.config_manager import Config
 from ..core.torrent_manager import TorrentManager
-from ..helper.ext_utils.bot_utils import new_task
+from ..helper.ext_utils.bot_utils import create_tracked_task, new_task
+from ..helper.ext_utils.links_utils import is_url
 from ..helper.ext_utils.status_utils import get_readable_file_size
 from ..helper.ext_utils.telegraph_helper import telegraph
+from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.message_utils import (
     delete_message,
@@ -25,8 +32,10 @@ TELEGRAPH_LIMIT = 300
 
 # ---------------- Jackett / Prowlarr (Torznab) search ---------------- #
 JACKETT_CACHE = {}
+JACKETT_CACHE_LIMIT = 100
 JACKETT_PAGE_SIZE = 8
 SERIES_QUEUE_LOCK = asyncio.Lock()
+PROWLARR_SEARCH_PATH = "/api/v1/search"
 _TORZNAB_NS = "{http://torznab.com/schemas/2015/feed}attr"
 
 
@@ -36,9 +45,9 @@ def jackett_enabled():
 
 def parse_season_info(title: str):
     """Return (is_series, season_num, is_pack) for a release title."""
-    clean_title = re.sub(r"[._\-]", " ", title)
+    clean_title = re.sub(r"[._]", " ", title)
     if re.search(
-        r"\b(complete series|s01\s*[-–]\s*s\d+|seasons?\s*1\s*[-–]\s*\d+)\b",
+        r"\b(complete[ -]series|s\d{1,2}\s*[-–]\s*s\d{1,2}|seasons?\s*\d{1,2}\s*[-–]\s*\d{1,2})\b",
         clean_title,
         re.IGNORECASE,
     ):
@@ -67,12 +76,14 @@ def _result_entry(title, size, seeders, url):
 
 
 def jackett_api_url(base_url: str):
-    """Support full Torznab URLs, Prowlarr endpoints, or Jackett endpoints."""
+    """Support full Torznab URLs, or the base URL of Prowlarr or Jackett."""
     base_url = base_url.rstrip("/")
-    if "/torznab" in base_url or "/api" in base_url:
+    path = urlsplit(base_url).path
+    if "/torznab" in path or "/api" in path:
         return base_url
     if "prowlarr" in base_url.lower() or ":9696" in base_url:
-        return f"{base_url}/api/v1/indexer/all/torznab/api"
+        # Prowlarr has no all-indexers Torznab feed, only this JSON search.
+        return f"{base_url}{PROWLARR_SEARCH_PATH}"
     return f"{base_url}/api/v2.0/indexers/all/results/torznab/api"
 
 
@@ -81,11 +92,33 @@ def jackett_engine_name():
     return "Prowlarr" if "prowlarr" in url.lower() or ":9696" in url else "Jackett"
 
 
-def parse_torznab(xml_text: str, limit: int):
+def _best_seeded(results, limit):
+    return sorted(results, key=lambda x: x["seeders"], reverse=True)[:limit]
+
+
+def parse_prowlarr(releases, limit: int):
+    """Parse a Prowlarr /api/v1/search response like parse_torznab."""
+    return _best_seeded(
+        [
+            _result_entry(
+                r.get("title") or "Unknown", r.get("size") or 0, r.get("seeders") or 0, url
+            )
+            for r in releases
+            if r.get("protocol") == "torrent"
+            and (url := r.get("magnetUrl") or r.get("downloadUrl"))
+        ],
+        limit,
+    )
+
+
+def parse_torznab(xml_text, limit: int):
     """Parse a Torznab RSS response into result dicts sorted by seeders."""
     results = []
     # Owner-configured indexer; stdlib expat does not resolve external entities.
-    channel = ET.fromstring(xml_text).find("channel")  # noqa: S314
+    root = ET.fromstring(xml_text)  # noqa: S314
+    if root.tag == "error":
+        raise ValueError(root.get("description") or "Torznab error")
+    channel = root.find("channel")
     if channel is None:
         return results
     for item in channel.findall("item"):
@@ -109,13 +142,12 @@ def parse_torznab(xml_text: str, limit: int):
                     pass
             elif name == "magneturl" and value:
                 magnet_url = value
+        if not torrent_link and (enclosure := item.find("enclosure")) is not None:
+            torrent_link = enclosure.get("url", "")
         download_url = magnet_url or torrent_link
         if download_url:
             results.append(_result_entry(title, size, seeders, download_url))
-        if len(results) >= limit:
-            break
-    results.sort(key=lambda x: x["seeders"], reverse=True)
-    return results
+    return _best_seeded(results, limit)
 
 
 async def query_jackett(query: str, limit: int = None):
@@ -123,19 +155,58 @@ async def query_jackett(query: str, limit: int = None):
     if not jackett_enabled():
         return []
     limit = limit or Config.JACKETT_SEARCH_LIMIT or 50
-    params = {"apikey": Config.JACKETT_API_KEY, "t": "search", "q": query}
+    api_key = Config.JACKETT_API_KEY
+    api_url = jackett_api_url(Config.JACKETT_URL)
+    is_prowlarr = api_url.endswith(PROWLARR_SEARCH_PATH)
+    if is_prowlarr:
+        params = {"query": query, "type": "search"}
+        headers = {"X-Api-Key": api_key}
+    else:
+        params = {"apikey": api_key, "t": "search", "q": query}
+        headers = None
     try:
         async with AsyncSession() as session:
+            # Searching every indexer often takes longer than 20 seconds.
             resp = await session.get(
-                jackett_api_url(Config.JACKETT_URL), params=params, timeout=20
+                api_url, params=params, headers=headers, timeout=60
             )
             if resp.status_code != 200:
                 LOGGER.error(f"Jackett API returned status {resp.status_code}")
                 return []
-            return parse_torznab(resp.text, limit)
+            if is_prowlarr:
+                return parse_prowlarr(resp.json(), limit)
+            return parse_torznab(resp.content, limit)
     except Exception as e:
-        LOGGER.error(f"Error querying Jackett: {e}")
+        LOGGER.error(f"Error querying Jackett: {e}".replace(api_key, "***"))
         return []
+
+
+async def resolve_torrent_link(url):
+    """Turn an indexer link into a magnet or a local .torrent file.
+
+    These links often point to a private host name and redirect to a magnet,
+    which the mirror command does not accept.
+    """
+    async with AsyncSession() as session:
+        for _ in range(6):
+            if url.lower().startswith("magnet:"):
+                # Raw spaces would be parsed as command arguments.
+                return "%20".join(url.split())
+            resp = await session.get(url, timeout=60, allow_redirects=False)
+            if not (resp.is_redirect and (location := resp.headers.get("location"))):
+                break
+            url = urljoin(url, location)
+        else:
+            raise ValueError("Too many redirects from the indexer")
+    if resp.status_code != 200 or not (resp.content or b"").startswith(b"d"):
+        raise ValueError(
+            f"The indexer did not return a torrent (HTTP {resp.status_code})"
+        )
+    await makedirs(DOWNLOAD_DIR, exist_ok=True)
+    path = f"{DOWNLOAD_DIR}{uuid4().hex}.torrent"
+    async with aiopen(path, "wb") as f:
+        await f.write(resp.content)
+    return path
 
 
 async def query_qb_plugins(query: str, limit: int = None):
@@ -152,15 +223,17 @@ async def query_qb_plugins(query: str, limit: int = None):
             pattern=query, plugins=["all"], category="all"
         )
         search_id = search_job.id
-        for _ in range(30):
-            await asyncio.sleep(1)
-            result_status = await TorrentManager.qbittorrent.search.status(search_id)
-            if result_status and result_status[0].status != "Running":
-                break
-        dict_search_results = await TorrentManager.qbittorrent.search.results(
-            id=search_id, limit=limit
-        )
-        await TorrentManager.qbittorrent.search.delete(search_id)
+        try:
+            for _ in range(30):
+                await asyncio.sleep(1)
+                result_status = await TorrentManager.qbittorrent.search.status(search_id)
+                if result_status and result_status[0].status != "Running":
+                    break
+            dict_search_results = await TorrentManager.qbittorrent.search.results(
+                id=search_id, limit=limit
+            )
+        finally:
+            await TorrentManager.qbittorrent.search.delete(search_id)
         for r in getattr(dict_search_results, "results", []):
             url = getattr(r, "fileUrl", "")
             if url:
@@ -186,9 +259,20 @@ def _distinct_seasons(results):
     seasons = {}
     for r in results:
         s_num = r.get("season")
-        if s_num is not None and s_num not in seasons:
+        # A single episode must not stand in for its season.
+        if s_num is not None and r.get("is_pack", True) and s_num not in seasons:
             seasons[s_num] = r
     return seasons
+
+
+def _remember_search(session):
+    """Store a search under a short id, dropping the oldest idle ones."""
+    search_id = f"{session['user_id']}_{uuid4().hex[:8]}"
+    JACKETT_CACHE[search_id] = session
+    idle = [k for k, s in JACKETT_CACHE.items() if not s.get("queue")]
+    for key in idle[:-JACKETT_CACHE_LIMIT]:
+        del JACKETT_CACHE[key]
+    return search_id
 
 
 def build_search_page(search_id: str, session: dict, page_no: int = 1):
@@ -210,7 +294,7 @@ def build_search_page(search_id: str, session: dict, page_no: int = 1):
         buttons.data_button("Previous", f"torser {search_id} page prev")
     if page_no < total_pages:
         buttons.data_button("Next", f"torser {search_id} page next")
-    if any(r.get("season") for r in results):
+    if _distinct_seasons(results):
         buttons.data_button("📺 Filter by Season", f"torser {search_id} season_view")
     buttons.data_button("Cancel", f"torser {search_id} cancel", "footer")
 
@@ -254,6 +338,7 @@ async def jackett_search(message):
     engine_name = jackett_engine_name()
     # Priority 1: Torznab indexer, Priority 2: qBittorrent plugins
     results = await query_jackett(query)
+    is_indexer = bool(results)
     if not results:
         engine_name = "qBit Plugins"
         results = await query_qb_plugins(query)
@@ -265,49 +350,97 @@ async def jackett_search(message):
         )
         return
 
-    search_id = f"{message.from_user.id}_{message.id}"
-    JACKETT_CACHE[search_id] = {
+    session = {
         "results": results,
         "user_id": message.from_user.id,
+        "message": message,
         "query": query,
         "engine": engine_name,
+        "is_indexer": is_indexer,
         "page_no": 1,
     }
-    caption, menu = build_search_page(search_id, JACKETT_CACHE[search_id], 1)
+    search_id = _remember_search(session)
+    caption, menu = build_search_page(search_id, session, 1)
     await edit_message(status_msg, caption, menu)
 
 
-async def execute_task(client, message, torrent_url: str, mode: str):
+async def execute_task(client, message, item, mode: str, is_indexer: bool):
+    """Start a qBittorrent task for a result as if ``message`` had requested it."""
     from .mirror_leech import Mirror
 
-    dummy_message = message.reply_to_message or message
-    dummy_message.text = f"dummy {torrent_url}"
-    bot_loop.create_task(
-        Mirror(
-            client, dummy_message, is_qbit=True, is_leech=mode == "leech"
-        ).new_event()
-    )
-
-
-async def process_series_queue(client, message, season_tasks: list, mode: str):
-    async with SERIES_QUEUE_LOCK:
-        cooldown = Config.JACKETT_SERIES_COOLDOWN or 180
-        total = len(season_tasks)
-        for idx, task in enumerate(season_tasks, start=1):
+    url = "%20".join(item["url"].split())
+    # A public plugin link goes to qBittorrent as is.
+    if is_indexer or not is_url(url):
+        try:
+            url = await resolve_torrent_link(url)
+        except Exception as e:
+            error = str(e).replace(Config.JACKETT_API_KEY or "\0", "***")
+            LOGGER.error(f"Could not resolve torrent link: {error}")
             await send_message(
                 message,
+                "<b>✦ TASK NOT STARTED</b>\n"
+                f"<code>{escape(item['title'])}</code>\n"
+                f"<i>{escape(error)}</i>",
+            )
+            return
+    command = (
+        BotCommands.QbLeechCommand if mode == "leech" else BotCommands.QbMirrorCommand
+    )
+    message.text = f"/{command[0]} {url}"
+
+    async def start():
+        try:
+            await Mirror(
+                client, message, is_qbit=True, is_leech=mode == "leech"
+            ).new_event()
+        finally:
+            if url.endswith(".torrent") and await aiopath.isfile(url):
+                await remove(url)
+
+    create_tracked_task(start())
+
+
+async def process_series_queue(client, session, status_msg, season_tasks: list, mode: str):
+    async with SERIES_QUEUE_LOCK:
+        cooldown = max(0, Config.JACKETT_SERIES_COOLDOWN or 0)
+        total = len(season_tasks)
+        for idx, task in enumerate(season_tasks, start=1):
+            season_msg = await send_message(
+                status_msg,
                 f"<b>✦ STARTING SEASON [{idx}/{total}]</b>\n"
                 f"<code>{escape(task['title'])}</code>\n"
                 f"<b>Mode</b> : <b>{mode.upper()}</b>",
             )
-            await execute_task(client, message, task["url"], mode)
-            if idx < total:
+            if not isinstance(season_msg, Message):
+                LOGGER.error(f"Season {idx}/{total} not started: {season_msg}")
+                continue
+            # Task ids come from the message id, so every season needs its own
+            # message, owned by the user who searched.
+            season_msg.from_user = session["message"].from_user
+            # DELETE_LINKS would delete the replied queue message too.
+            season_msg.reply_to_message = None
+            await execute_task(client, season_msg, task, mode, session["is_indexer"])
+            if idx < total and cooldown:
                 wait_note = await send_message(
-                    message,
+                    status_msg,
                     f"<i>Waiting {cooldown}s cooldown before next season to prevent flood limits...</i>",
                 )
-                await asyncio.sleep(cooldown)
-                await delete_message(wait_note)
+                try:
+                    await asyncio.sleep(cooldown)
+                finally:
+                    await delete_message(wait_note)
+        await edit_message(
+            status_msg,
+            f"<b>✦ ALL {total} SEASONS PROCESSED</b>\n<b>Mode</b> : <b>{mode.upper()}</b>",
+        )
+
+
+def _shown_link(item, is_indexer):
+    """Copyable link of a result; indexer links carry the API key, so hide them."""
+    url = item["url"]
+    if is_indexer and not url.lower().startswith("magnet:"):
+        return ""
+    return f"🧲 <b>Magnet / Link (tap to copy)</b> :\n<code>{escape(url)}</code>\n\n"
 
 
 def _action_buttons(search_id, idx, back):
@@ -319,15 +452,15 @@ def _action_buttons(search_id, idx, back):
     return buttons.build_menu(2)
 
 
-def _release_details(title, item, engine_name, footer):
+def _release_details(title, item, session, footer):
+    link = _shown_link(item, session["is_indexer"])
     return (
         f"<b>✦ {title}</b>\n"
         f"🎬 <code>{escape(item['title'])}</code>\n"
         f"📦 <b>Size</b> : {item['readable_size']}\n"
         f"⬆️ <b>Seeders</b> : {item['seeders']}\n"
-        f"⚙️ <b>Engine</b> : <code>{engine_name}</code>\n\n"
-        f"🧲 <b>Magnet / Link (tap to copy)</b> :\n<code>{escape(item['url'])}</code>\n\n"
-        f"<i>{footer}</i>"
+        f"⚙️ <b>Engine</b> : <code>{session['engine']}</code>\n\n"
+        f"{link}<i>{footer}{' or copy link above for manual -s selection' if link else ''}:</i>"
     )
 
 
@@ -338,24 +471,37 @@ async def jackett_search_update(client, query):
         return
     search_id, action = data[1], data[2]
     session = JACKETT_CACHE.get(search_id)
+    if search_id.split("_")[0] != str(query.from_user.id):
+        await query.answer("This search menu is not yours!", show_alert=True)
+        return
     if not session and action != "cancel":
         await query.answer("Search session expired! Please search again.", show_alert=True)
-        return
-    if session and session["user_id"] != query.from_user.id:
-        await query.answer("This search menu is not yours!", show_alert=True)
         return
     message = query.message
 
     if action == "cancel":
         JACKETT_CACHE.pop(search_id, None)
+        if session and (queue := session.get("queue")):
+            queue.cancel()
+            await query.answer("Queue canceled.")
+            await edit_message(
+                message,
+                "<b>✦ QUEUE CANCELLED</b>\n"
+                "<i>No more seasons will start. Seasons already started keep running.</i>",
+            )
+            return
         await query.answer("Search canceled.")
         await edit_message(
             message, "<b>✦ SEARCH CANCELLED</b>\n<i>Search session canceled.</i>"
         )
         return
 
+    if session.get("queue"):
+        await query.answer("These seasons are already queued.", show_alert=True)
+        return
+
     results = session["results"]
-    engine_name = session.get("engine", "Search Engine")
+    engine_name = session["engine"]
 
     if action == "page":
         page_no = session.get("page_no", 1)
@@ -385,7 +531,7 @@ async def jackett_search_update(client, query):
             f"<b>Query</b> : <code>{escape(session['query'])}</code>\n"
             f"<b>Engine</b> : <code>{engine_name}</code>\n\n"
             "Select an individual season or choose <b>All Seasons</b>.\n"
-            "<i>(All Seasons downloads one season at a time with anti-flood delay)</i>",
+            "<i>(All Seasons starts one season at a time with anti-flood delay)</i>",
             buttons.build_menu(2),
         )
     elif action == "back_list":
@@ -403,8 +549,8 @@ async def jackett_search_update(client, query):
             _release_details(
                 "SELECTED RELEASE",
                 results[idx],
-                engine_name,
-                "Choose action or copy link above for manual -s selection:",
+                session,
+                "Choose action",
             ),
             _action_buttons(search_id, idx, "back_list"),
         )
@@ -420,8 +566,8 @@ async def jackett_search_update(client, query):
             _release_details(
                 f"SELECTED SEASON {s_num}",
                 item,
-                engine_name,
-                f"Choose action for Season {s_num} or copy link above:",
+                session,
+                f"Choose action for Season {s_num}",
             ),
             _action_buttons(search_id, results.index(item), "season_view"),
         )
@@ -432,7 +578,7 @@ async def jackett_search_update(client, query):
         buttons.data_button("📤 Leech All", f"torser {search_id} run_all leech")
         buttons.data_button("Back", f"torser {search_id} season_view", "footer")
         buttons.data_button("Cancel", f"torser {search_id} cancel", "footer")
-        cooldown = Config.JACKETT_SERIES_COOLDOWN or 180
+        cooldown = max(0, Config.JACKETT_SERIES_COOLDOWN or 0)
         summary_text = (
             f"<b>✦ QUEUE ALL SEASONS ({len(seasons)} found)</b>\n"
             f"<b>Engine</b> : <code>{engine_name}</code>\n\n"
@@ -443,7 +589,7 @@ async def jackett_search_update(client, query):
                 f"(Seeds: {seasons[s_num]['seeders']})\n"
             )
         summary_text += (
-            f"\n<i>Each season will be processed one by one with a {cooldown}s "
+            f"\n<i>Seasons will be started one by one with a {cooldown}s "
             "rest period to prevent Telegram FloodWait.</i>\n\nChoose destination:"
         )
         await query.answer()
@@ -463,7 +609,9 @@ async def jackett_search_update(client, query):
             f"<b>Size</b> : {item['readable_size']}\n"
             f"<b>Engine</b> : <code>{engine_name}</code>",
         )
-        await execute_task(client, message, item["url"], mode)
+        await execute_task(
+            client, session["message"], item, mode, session["is_indexer"]
+        )
     elif action == "run_all":
         mode = data[3]
         seasons = _distinct_seasons(results)
@@ -471,15 +619,24 @@ async def jackett_search_update(client, query):
             await query.answer("No distinct seasons found!", show_alert=True)
             return
         sorted_tasks = [seasons[k] for k in sorted(seasons)]
-        JACKETT_CACHE.pop(search_id, None)
+        buttons = ButtonMaker()
+        buttons.data_button("Cancel", f"torser {search_id} cancel")
+
+        async def run_queue():
+            try:
+                await edit_message(
+                    message,
+                    f"<b>✦ QUEUED {len(sorted_tasks)} SEASONS FOR {mode.upper()}</b>\n"
+                    f"<b>Engine</b> : <code>{engine_name}</code>\n"
+                    "<i>Processing sequentially with safe cooldown...</i>",
+                    buttons.build_menu(1),
+                )
+                await process_series_queue(client, session, message, sorted_tasks, mode)
+            finally:
+                JACKETT_CACHE.pop(search_id, None)
+
+        session["queue"] = create_tracked_task(run_queue())
         await query.answer(f"Queued {len(sorted_tasks)} seasons for {mode.upper()}!")
-        await edit_message(
-            message,
-            f"<b>✦ QUEUED {len(sorted_tasks)} SEASONS FOR {mode.upper()}</b>\n"
-            f"<b>Engine</b> : <code>{engine_name}</code>\n"
-            "<i>Processing sequentially with safe cooldown...</i>",
-        )
-        bot_loop.create_task(process_series_queue(client, message, sorted_tasks, mode))
 
 
 async def initiate_search_tools():

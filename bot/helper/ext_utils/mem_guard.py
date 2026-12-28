@@ -2,11 +2,12 @@ import gc
 import linecache
 import tracemalloc
 from asyncio import Condition, get_running_loop, sleep
+from contextlib import asynccontextmanager
 from time import time
 
 from ... import LOGGER
 from ...core.config_manager import Config
-from .bot_lock import get_system_resources_cached
+from .bot_lock import _read_cgroup_file, get_system_resources_cached
 
 MB = 1024 * 1024
 _MIN_BUDGET = 48 * MB
@@ -24,13 +25,38 @@ def rss_bytes():
         return 0
 
 
+def _cgroup_used():
+    """Memory the container cannot reclaim, or None outside a cgroup."""
+    for used_file, stat_file, key in (
+        ("memory.current", "memory.stat", "inactive_file"),
+        (
+            "memory/memory.usage_in_bytes",
+            "memory/memory.stat",
+            "total_inactive_file",
+        ),
+    ):
+        used = _read_cgroup_file(f"/sys/fs/cgroup/{used_file}")
+        if not used or not used.isdigit():
+            continue
+        stats = _read_cgroup_file(f"/sys/fs/cgroup/{stat_file}") or ""
+        for line in stats.splitlines():
+            name, _, value = line.partition(" ")
+            if name == key:
+                return max(0, int(used) - int(value))
+        return int(used)
+    return None
+
+
 def available_bytes():
     try:
         from psutil import virtual_memory
 
-        return virtual_memory().available
+        free = virtual_memory().available
     except Exception:
         return 0
+    # psutil reports the host, which a container may not use in full.
+    used = _cgroup_used()
+    return free if used is None else min(free, max(0, limit_bytes() - used))
 
 
 def limit_bytes():
@@ -56,14 +82,13 @@ class Budget:
 
     @property
     def limit(self):
-        if self._limit is None:
-            configured = (Config.MEM_BUDGET or 0) * MB
-            if configured > 0:
-                self._limit = configured
-            else:
-                share = int(limit_bytes() * 0.15)
-                self._limit = max(_MIN_BUDGET, min(_MAX_BUDGET, share))
-        return self._limit
+        if self._limit is not None:
+            return self._limit
+        configured = (Config.MEM_BUDGET or 0) * MB
+        if configured > 0:
+            return configured
+        share = int(limit_bytes() * 0.15)
+        return max(_MIN_BUDGET, min(_MAX_BUDGET, share))
 
     @property
     def used(self):
@@ -84,10 +109,9 @@ class Budget:
         size = max(0, int(size))
         if size <= 0:
             return 0
-        cap = max(self.limit, size)
         async with self._cond:
             waited = False
-            while self._used + size > cap:
+            while self._used + size > max(self.limit, size):
                 waited = True
                 await self._cond.wait()
             if waited:
@@ -100,9 +124,18 @@ class Budget:
         size = max(0, int(size))
         if size <= 0:
             return
+        # Before the await: a second cancel there must not leak the bytes.
+        self._used = max(0, self._used - size)
         async with self._cond:
-            self._used = max(0, self._used - size)
             self._cond.notify_all()
+
+    @asynccontextmanager
+    async def hold(self, size):
+        await self.reserve(size)
+        try:
+            yield
+        finally:
+            await self.release(size)
 
     def stats(self):
         return {
@@ -119,6 +152,14 @@ _caches = {}
 
 def register_cache(name, size_fn, trim_fn=None):
     _caches[name] = (size_fn, trim_fn)
+
+
+def forget_caches(module):
+    """Drop the caches an unloaded module registered."""
+    for name, (size_fn, _) in list(_caches.items()):
+        owner = getattr(size_fn, "__module__", None) or ""
+        if owner == module or owner.startswith(f"{module}."):
+            del _caches[name]
 
 
 def cache_sizes():
@@ -206,6 +247,7 @@ class Monitor:
         self.peak = 0
         self.trims = 0
         self.last = 0
+        self._warned = False
         self._task = None
 
     def sample(self):
@@ -234,6 +276,9 @@ class Monitor:
                     collected = gc.collect()
                     self.trims += 1
                     after = self.sample()
+                    if self._warned:
+                        continue
+                    self._warned = True
                     LOGGER.warning(
                         f"memory at {ratio * 100:.0f}% of "
                         f"{readable(limit_bytes())} ({readable(used)}); "
@@ -248,6 +293,8 @@ class Monitor:
                             )
                 elif ratio >= 0.7:
                     trim_caches(aggressive=False)
+                else:
+                    self._warned = False
             except Exception as err:
                 LOGGER.error(f"memory monitor: {err}")
 

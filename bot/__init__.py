@@ -28,9 +28,9 @@ from logging import (
     getLogger,
     Formatter,
 )
-from logging.handlers import RotatingFileHandler
+from logging.handlers import RotatingFileHandler, WatchedFileHandler
 from json import dumps as json_dumps
-from os import cpu_count
+from os import cpu_count, environ
 from time import time
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -98,7 +98,10 @@ else:
 
 basicConfig(
     handlers=[
-        RotatingFileHandler(
+        # Only the bot rotates the shared log; the web process follows the rename.
+        WatchedFileHandler("log.txt", encoding="utf-8")
+        if environ.get("AMATERASU_WEB_PROCESS")
+        else RotatingFileHandler(
             "log.txt", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         ),
         StreamHandler(),
@@ -181,7 +184,6 @@ queue_dict_lock = Lock()
 qb_listener_lock = Lock()
 nzb_listener_lock = Lock()
 jd_listener_lock = Lock()
-same_directory_lock = Lock()
 
 def _sabnzbd_key():
     from bot.helper.ext_utils.bot_utils import derive_service_password

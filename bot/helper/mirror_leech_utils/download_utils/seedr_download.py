@@ -3,9 +3,11 @@ from contextlib import suppress
 from os import path as ospath
 from secrets import token_hex
 
+from aiofiles.os import remove
+
 from .... import LOGGER, task_dict, task_dict_lock, user_data
 from ....core.config_manager import Config
-from ....core.seedr_client import SeedrClient
+from ....core.seedr_client import SeedrClient, seedr_creds
 from ...ext_utils.links_utils import (
     get_magnet_from_torrent,
     get_magnet_from_url,
@@ -76,6 +78,12 @@ async def _build_contents(seedr_client, torrent_download_dir):
     return contents, total_size
 
 
+async def _delete_seedr_torrent(seedr_client, torrent_id):
+    # A finished torrent is already gone from the list, so failing is normal.
+    with suppress(Exception):
+        await seedr_client.delete("torrent", torrent_id)
+
+
 async def _delete_seedr_folder(seedr_client, torrent_download_dir):
     if not torrent_download_dir:
         return
@@ -90,7 +98,9 @@ async def add_seedr_download(listener, path):
     if isinstance(listener.link, str) and not is_magnet(listener.link):
         try:
             if ospath.isfile(listener.link):
-                listener.link = get_magnet_from_torrent(listener.link)
+                torrent_path = listener.link
+                listener.link = get_magnet_from_torrent(torrent_path)
+                await remove(torrent_path)
             elif is_url(listener.link) and (
                 listener.link.endswith(".torrent") or "torrent" in listener.link.lower()
             ):
@@ -119,15 +129,18 @@ async def add_seedr_download(listener, path):
     torrent_download_dir = None
     gid = token_hex(5)
     user_dict = user_data.get(listener.user_id, {})
-    email = user_dict.get("SEEDR_EMAIL") or Config.SEEDR_EMAIL
-    password = user_dict.get("SEEDR_PASSWORD") or Config.SEEDR_PASSWORD
     delete_folder = user_dict.get("SEEDR_DELETE_FOLDER", Config.SEEDR_DELETE_FOLDER)
-    seedr_client = SeedrClient(email, password)
+    seedr_client = SeedrClient(*seedr_creds(listener.user_id))
     try:
         await seedr_client.login()
         log_link = (
             f"{listener.link[:60]}..." if is_magnet(listener.link) else listener.link
         )
+        # Listed before adding: a torrent cached by Seedr finishes at once.
+        known_folders = {
+            f.get("id")
+            for f in (await seedr_client.list_contents("0")).get("folders", [])
+        }
         LOGGER.info(f"Adding Seedr Torrent: {log_link}")
         result = await seedr_client.add_torrent(listener.link)
         torrent_id = result.get("torrent_id") or result.get("user_torrent_id")
@@ -140,13 +153,13 @@ async def add_seedr_download(listener, path):
             listener.name = listener.name or title
             is_bl, bl_kw = await check_blacklisted_keywords(listener, title)
             if is_bl:
-                await seedr_client.delete("torrent", torrent_id)
+                await _delete_seedr_torrent(seedr_client, torrent_id)
                 await listener.on_download_error(
                     f"Task cancelled! Name contains blacklisted keyword: <code>{bl_kw}</code>"
                 )
                 return
 
-        status = SeedrStatus(listener, torrent_id, seedr_client)
+        status = SeedrStatus(listener, torrent_id, seedr_client, gid)
         async with task_dict_lock:
             task_dict[listener.mid] = status
 
@@ -154,16 +167,26 @@ async def add_seedr_download(listener, path):
         if listener.multi <= 1:
             await send_status_message(listener.message)
 
-        known_folders = {
-            f.get("id")
-            for f in (await seedr_client.list_contents("0")).get("folders", [])
-        }
         folder_names = {title} if title else set()
-        torrent_download_dir = None
         not_found_count = 0
+        failed_polls = 0
+        size_checked = False
         while not listener.is_cancelled:
             await sleep(5)
-            result = await seedr_client.list_contents("0")
+            if listener.is_cancelled:
+                break
+            try:
+                result = await seedr_client.list_contents("0")
+                if result.get("error"):
+                    raise ValueError(f"Seedr API error: {result['error']}")
+                failed_polls = 0
+            except Exception as e:
+                # One failed request must not discard a long cloud download.
+                failed_polls += 1
+                if failed_polls >= 5:
+                    raise
+                LOGGER.warning(f"Seedr status request failed: {e}")
+                continue
 
             torrent = next(
                 (
@@ -179,7 +202,7 @@ async def add_seedr_download(listener, path):
                 status._info.update(
                     {
                         "name": torrent.get("name", listener.name),
-                        "size": torrent.get("size", 0) or 0,
+                        "size": int(torrent.get("size", 0) or 0),
                         "progress": _torrent_progress(torrent),
                         "speed": float(torrent.get("download_rate", 0) or 0),
                         "stopped": int(torrent.get("stopped", 0) or 0),
@@ -191,10 +214,17 @@ async def add_seedr_download(listener, path):
                         listener, torrent["name"]
                     )
                     if is_bl:
-                        await seedr_client.delete("torrent", torrent_id)
+                        await _delete_seedr_torrent(seedr_client, torrent_id)
                         await listener.on_download_error(
                             f"Task cancelled! Name contains blacklisted keyword: <code>{bl_kw}</code>"
                         )
+                        return
+                if not size_checked and status._info["size"]:
+                    size_checked = True
+                    listener.size = status._info["size"]
+                    if limit_exceeded := await limit_checker(listener):
+                        await _delete_seedr_torrent(seedr_client, torrent_id)
+                        await listener.on_download_error(limit_exceeded, is_limit=True)
                         return
                 warn = str(torrent.get("warnings") or "").strip()
                 if warn and warn not in ("[]", "{}"):
@@ -236,12 +266,15 @@ async def add_seedr_download(listener, path):
             return
 
         contents, total_size = await _build_contents(seedr_client, torrent_download_dir)
+        if listener.is_cancelled:
+            await _delete_seedr_folder(seedr_client, torrent_download_dir)
+            return
         if not contents:
             raise ValueError("Seedr torrent has no files to download!")
         for item in contents:
             is_bl, bl_kw = await check_blacklisted_keywords(listener, item["filename"])
             if is_bl:
-                await seedr_client.delete("torrent", torrent_id)
+                await _delete_seedr_torrent(seedr_client, torrent_id)
                 await _delete_seedr_folder(seedr_client, torrent_download_dir)
                 await listener.on_download_error(
                     f"Task cancelled! Name contains blacklisted keyword: <code>{bl_kw}</code>"
@@ -296,7 +329,8 @@ async def add_seedr_download(listener, path):
             await _delete_seedr_folder(seedr_client, torrent_download_dir)
     except Exception as e:
         if torrent_id:
-            with suppress(Exception):
-                await seedr_client.delete("torrent", torrent_id)
+            await _delete_seedr_torrent(seedr_client, torrent_id)
         await _delete_seedr_folder(seedr_client, torrent_download_dir)
+        if listener.is_cancelled:
+            return
         await listener.on_download_error(f"{e}".strip())

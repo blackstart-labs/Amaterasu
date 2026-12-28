@@ -6,15 +6,17 @@ storage info and sudo-confirmed deletion. Blocking rclone calls run in the
 bot thread pool so the event loop never freezes.
 """
 
+import asyncio
 import json
 import re
 import subprocess
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from heapq import nlargest
 from html import escape
-from pathlib import Path
-from threading import Lock
-from urllib.parse import quote, urljoin
+from pathlib import Path, PurePosixPath
+from time import monotonic
+from urllib.parse import quote
 from uuid import uuid4
 
 from rapidfuzz import fuzz
@@ -22,6 +24,7 @@ from rapidfuzz import fuzz
 from .. import LOGGER, sudo_users
 from ..core.config_manager import BinConfig, Config
 from ..helper.ext_utils.bot_utils import new_task, sync_to_async
+from ..helper.ext_utils.status_utils import get_readable_file_size as format_size
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.filters import CustomFilters
 from ..helper.telegram_helper.message_utils import (
@@ -33,6 +36,9 @@ from ..helper.telegram_helper.message_utils import (
 RESULTS_PER_PAGE = 4
 INDEX_TTL = 600  # Refresh every 10 minutes
 SEARCH_CACHE_LIMIT = 50
+LATEST_LIMIT = 500
+DELETE_REQUEST_TTL = 3600
+DELETE_TARGET_LIMIT = 20
 
 # Store search results temporarily
 search_cache = {}
@@ -42,80 +48,137 @@ search_history = {}
 pending_deletions = {}
 
 # ---------------- Auto Index Refresh Cache ---------------- #
-global_file_index = []
-global_index_timestamp = None
-_index_lock = Lock()
-_storage_cache = {"value": None, "time": None}
+_INDEX_KEYS = ("Path", "Name", "Size", "ModTime", "IsDir")
+_index = {"remote": "", "files": None, "loaded": 0, "attempt": -1, "failed": False}
+_index_lock = asyncio.Lock()
+_storage_cache = {"remote": "", "value": None, "time": 0}
 
 
 # ---------------- Helper Functions ---------------- #
 def _remote():
-    return Config.RCLONE_REMOTE or ""
+    remote = (Config.RCLONE_REMOTE or "").strip()
+    # Without a colon rclone would list, and delete, local files.
+    return remote if ":" in remote else ""
+
+
+def remote_path(path, remote=None):
+    """Full rclone path of an index entry; RCLONE_REMOTE may lack a final slash."""
+    remote = remote or _remote()
+    sep = "" if remote.endswith((":", "/")) else "/"
+    return f"{remote}{sep}{path}"
 
 
 def _base_path():
     return (Config.REMOTE_BASE_PATH or "").strip("/")
 
 
+def serve_link(path, is_dir=False):
+    """rclone serve URL of an index entry, or "" when serving is off."""
+    if not Config.RCLONE_SERVE_URL:
+        return ""
+    name, _, root = _remote().partition(":")
+    full = "/".join(p for p in (root.strip("/"), path) if p)
+    base = _base_path()
+    if base and full != base and not full.startswith(f"{base}/"):
+        full = f"{base}/{full}"
+    if Config.RCLONE_USE_REMOTE_PREFIX and name:
+        full = f"{name}/{full}"
+    return f"{Config.RCLONE_SERVE_URL.rstrip('/')}/{quote(full)}{'/' if is_dir else ''}"
+
+
 def run_rclone_command(cmd, description="rclone command"):
     """Run rclone command with logging and error handling (blocking)."""
     LOGGER.info(f"Running: {' '.join(cmd)}")
     try:
-        result = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode()
-        LOGGER.info(f"{description} succeeded.")
-        return result
-    except subprocess.CalledProcessError as e:
-        LOGGER.error(
-            f"{description} failed with code {e.returncode}: {e.output.decode(errors='ignore')}"
-        )
+        # stderr stays separate: rclone notices there would corrupt JSON output.
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True)
     except Exception as e:
         LOGGER.error(f"{description} unexpected error: {e}")
-    return None
-
-
-def refresh_global_index(force=False):
-    """Return the cached remote index, refreshing it after INDEX_TTL or when forced."""
-    global global_file_index, global_index_timestamp
-
-    with _index_lock:
-        now = datetime.now()
-        if (
-            not force
-            and global_index_timestamp
-            and (now - global_index_timestamp).total_seconds() < INDEX_TTL
-        ):
-            return global_file_index
-
-        result = run_rclone_command(
-            [
-                BinConfig.RCLONE_NAME,
-                "--config",
-                "rclone.conf",
-                "lsjson",
-                _remote(),
-                "--fast-list",
-                "--recursive",
-            ],
-            description="Refreshing global index",
+        return None
+    if result.returncode:
+        LOGGER.error(
+            f"{description} failed with code {result.returncode}: "
+            f"{result.stderr.decode(errors='ignore')[-2000:]}"
         )
-        if result:
-            try:
-                global_file_index = json.loads(result)
-                global_index_timestamp = now
+        return None
+    LOGGER.info(f"{description} succeeded.")
+    return result.stdout.decode(errors="replace")
+
+
+def _load_index(remote):
+    """List the whole remote (blocking). None on failure."""
+    result = run_rclone_command(
+        [
+            BinConfig.RCLONE_NAME,
+            "--config",
+            "rclone.conf",
+            "lsjson",
+            remote,
+            "--fast-list",
+            "--recursive",
+            "--no-mimetype",
+        ],
+        description="Refreshing global index",
+    )
+    if result is None:
+        return None
+    try:
+        return json.loads(
+            result, object_hook=lambda item: {k: item[k] for k in _INDEX_KEYS if k in item}
+        )
+    except ValueError as e:
+        LOGGER.error(f"Failed to parse global index JSON: {e}")
+        return None
+
+
+async def search_files(force=False):
+    """Return the index of RCLONE_REMOTE, refreshing it after INDEX_TTL or when forced.
+
+    None means it is unavailable (or, when forced, that the refresh failed).
+    Callers wait on the event loop, so a slow remote never fills the thread pool.
+    """
+    requested = monotonic()
+    async with _index_lock:
+        remote = _remote()
+        if not remote:
+            return None
+        if _index["remote"] != remote:
+            _index.update(remote=remote, files=None, loaded=0, attempt=-1)
+            get_folder_size.cache_clear()
+        now = monotonic()
+        stale = _index["files"] is None or now - _index["loaded"] >= INDEX_TTL
+        # Callers that queued before the last run started share its result.
+        if (force or stale) and _index["attempt"] <= requested:
+            _index["attempt"] = now
+            files = await sync_to_async(_load_index, remote)
+            _index["failed"] = files is None
+            if files is not None:
+                _index.update(files=files, loaded=now)
                 get_folder_size.cache_clear()
-                LOGGER.info(
-                    f"Global index refreshed with {len(global_file_index)} files."
-                )
-                return global_file_index
-            except Exception as e:
-                LOGGER.error(f"Failed to parse global index JSON: {e}")
-
-        return global_file_index or None
+                LOGGER.info(f"Global index refreshed with {len(files)} entries.")
+        if force and _index["failed"]:
+            return None
+        return _index["files"]
 
 
-def search_files():
-    """Return file list from global cache. Auto refreshes every INDEX_TTL seconds."""
-    return refresh_global_index()
+def note_upload(destination, size, is_dir):
+    """Add a finished upload to the index so it is found before the next refresh."""
+    files = _index["files"]
+    prefix = remote_path("")
+    if files is None or _index["remote"] != _remote() or not destination.startswith(prefix):
+        return
+    path = destination[len(prefix) :].strip("/")
+    if not path or any(f["Path"] == path for f in files):
+        return
+    files.append(
+        {
+            "Path": path,
+            "Name": path.rsplit("/", 1)[-1],
+            "Size": -1 if is_dir else size,
+            "ModTime": datetime.now(UTC).isoformat(),
+            "IsDir": is_dir,
+        }
+    )
 
 
 def parse_size(size_str):
@@ -127,19 +190,8 @@ def parse_size(size_str):
         return None
     try:
         return int(float(match.group(1)) * units[match.group(2)])
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-
-
-def format_size(size_bytes):
-    """Convert size to human-readable format."""
-    if size_bytes <= 0:
-        return "-1.00B"
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size_bytes < 1024:
-            return f"{size_bytes:.2f}{unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.2f}PB"
 
 
 def normalize(text):
@@ -166,17 +218,18 @@ def match_file(query, filename, threshold=85):
     """
     Strict matching:
     1. Substring match (full query in filename)
-    2. OR strong fuzzy match using token_sort_ratio for every query word
+    2. OR every query word is in the filename, or closely resembles one of its words
     Prevents partial word false matches (e.g., "forza" won't match "formant").
     """
     query_norm = normalize(query)
     filename_norm = normalize(filename)
     if query_norm in filename_norm:
         return True
-    for word in query_norm.split():
-        if fuzz.token_sort_ratio(word, filename_norm) < threshold:
-            return False
-    return True
+    names = filename_norm.split()
+    return all(
+        word in filename_norm or any(fuzz.ratio(word, n) >= threshold for n in names)
+        for word in query_norm.split()
+    )
 
 
 def parse_date_filter(date_str):
@@ -187,18 +240,31 @@ def parse_date_filter(date_str):
     value = int(match.group(1))
     days = {"d": 1, "w": 7, "m": 30, "y": 365}[match.group(2)]  # m/y approximate
     # Aware so it compares with rclone's UTC ModTime instead of raising.
-    return datetime.now(UTC) - timedelta(days=value * days)
+    try:
+        return datetime.now(UTC) - timedelta(days=value * days)
+    except OverflowError:
+        return None
 
 
 def parse_search_args(args):
     """
     Parse search arguments and extract filters.
     Returns: (query, file_type, min_size, max_size, date_filter)
+    Raises ValueError for a filter value that cannot be understood.
 
     Examples:
         movie --type mkv --min 1GB --max 10GB
         document --date 7d
     """
+
+
+    def parsed(parser, flag, value):
+        if (result := parser(value)) is None:
+            raise ValueError(f"Invalid value for {flag}: {value}")
+        return result
+
+    # Telegram apps autocorrect "--" to a dash.
+    args = [re.sub(r"^[—–](?=(type|min|max|date)$)", "--", arg) for arg in args]
     query_parts = []
     file_type = min_size = max_size = date_filter = None
     i = 0
@@ -208,13 +274,13 @@ def parse_search_args(args):
             file_type = args[i + 1].lower().lstrip(".")
             i += 2
         elif arg == "--min" and i + 1 < len(args):
-            min_size = parse_size(args[i + 1])
+            min_size = parsed(parse_size, arg, args[i + 1])
             i += 2
         elif arg == "--max" and i + 1 < len(args):
-            max_size = parse_size(args[i + 1])
+            max_size = parsed(parse_size, arg, args[i + 1])
             i += 2
         elif arg == "--date" and i + 1 < len(args):
-            date_filter = parse_date_filter(args[i + 1])
+            date_filter = parsed(parse_date_filter, arg, args[i + 1])
             i += 2
         else:
             query_parts.append(arg)
@@ -238,6 +304,9 @@ def apply_filters(
     for f in files:
         is_dir = f.get("IsDir", False)
         if query and not match_file(query, f["Name"]):
+            continue
+        # Folders have no size, so without a query they would drown the size matches.
+        if is_dir and not query and (min_size is not None or max_size is not None):
             continue
         if file_type:
             # When a type filter is used, ignore directories
@@ -273,28 +342,23 @@ def get_folder_size(path):
     Returns (bytes, file_count) for a folder.
     Calculated from the cached index first, falls back to `rclone size` (blocking).
     """
-    norm_path = path.strip("/").lower()
-    if global_file_index:
-        total_bytes = file_count = 0
-        prefix = f"{norm_path}/"
-        for item in global_file_index:
-            item_path = item.get("Path", "").strip("/").lower()
-            if item_path.startswith(prefix) and not item.get("IsDir", False):
-                total_bytes += item.get("Size", 0)
-                file_count += 1
-        if file_count:
-            return total_bytes, file_count
+    total_bytes = file_count = 0
+    prefix = f"{path}/"
+    for item in _index["files"] or ():
+        if item["Path"].startswith(prefix) and not item.get("IsDir", False):
+            total_bytes += max(item.get("Size", 0), 0)
+            file_count += 1
+    if file_count:
+        return total_bytes, file_count
 
     try:
-        remote = _remote().split(":", 1)[0] + ":"
-        parts = [p.strip("/") for p in [_base_path(), path] if p and p.strip("/")]
         result = run_rclone_command(
             [
                 BinConfig.RCLONE_NAME,
                 "--config",
                 "rclone.conf",
                 "size",
-                f"{remote}{'/'.join(parts)}",
+                remote_path(path),
                 "--json",
             ],
             description=f"Getting folder size for {path}",
@@ -305,13 +369,6 @@ def get_folder_size(path):
     except Exception as e:
         LOGGER.error(f"Error parsing folder size for {path}: {e}")
     return 0, 0
-
-
-def _strip_base(path):
-    base = _base_path()
-    if base and path.startswith(f"{base}/"):
-        return path[len(base) + 1 :]
-    return path
 
 
 def page_bounds(total_results, page):
@@ -338,22 +395,17 @@ def create_result_text(matched_files, page, query, filters_applied, highlight=Tr
         f"<b>Page</b> : {start_idx // RESULTS_PER_PAGE + 1}/{total_pages}\n\n"
     )
 
-    serve_url = Config.RCLONE_SERVE_URL
     for i in range(start_idx, end_idx):
         f = matched_files[i]
         name = highlight_match(f["Name"], query if highlight else "")
-        path = _strip_base(f["Path"])
         if f.get("IsDir", False):
-            bytes_size, file_count = get_folder_size(path)
+            bytes_size, file_count = get_folder_size(f["Path"])
             size = f"{file_count} files | {format_size(bytes_size)}"
         else:
             size = format_size(f.get("Size", -1))
         icon = "📁" if f.get("IsDir", False) else "📄"
         reply += f"<b>{i + 1}.</b> {icon} {name}\n<b>Size</b> : {size}\n"
-        if serve_url:
-            public_link = urljoin(
-                serve_url + "/", quote(f"{_base_path()}/{path}".lstrip("/"))
-            )
+        if public_link := serve_link(f["Path"], f.get("IsDir", False)):
             reply += f'<a href="{escape(public_link)}">🔗 Open Link</a>\n'
         reply += "\n"
     return reply, total_pages
@@ -361,9 +413,13 @@ def create_result_text(matched_files, page, query, filters_applied, highlight=Tr
 
 def get_rclone_storage():
     """Returns (used, free, total) in bytes using `rclone about` (blocking, cached)."""
-    cached, stamp = _storage_cache["value"], _storage_cache["time"]
-    if cached and stamp and (datetime.now() - stamp).total_seconds() < INDEX_TTL:
-        return cached
+    remote = _remote()
+    if (
+        _storage_cache["value"]
+        and _storage_cache["remote"] == remote
+        and monotonic() - _storage_cache["time"] < INDEX_TTL
+    ):
+        return _storage_cache["value"]
     try:
         result = run_rclone_command(
             [
@@ -371,7 +427,7 @@ def get_rclone_storage():
                 "--config",
                 "rclone.conf",
                 "about",
-                _remote(),
+                remote,
                 "--json",
             ],
             description="Getting rclone storage",
@@ -379,8 +435,9 @@ def get_rclone_storage():
         if not result:
             return None
         data = json.loads(result)
-        value = (data.get("used", 0), data.get("free", 0), data.get("total", 0))
-        _storage_cache.update(value=value, time=datetime.now())
+        # Some backends leave fields out; -1 is shown as "Unknown".
+        value = tuple(data.get(key, -1) for key in ("used", "free", "total"))
+        _storage_cache.update(remote=remote, value=value, time=monotonic())
         return value
     except Exception as e:
         LOGGER.error(f"rclone storage error: {e}")
@@ -409,7 +466,8 @@ async def _remote_missing(message, status_msg=None):
         return False
     text = (
         "<b>✦ RCLONE LIBRARY</b>\n"
-        "<i>RCLONE_REMOTE is not configured. Set it in bot settings first.</i>"
+        "<i>RCLONE_REMOTE is not configured. Set it in bot settings first "
+        "(remote: or remote:path/).</i>"
     )
     if status_msg:
         await edit_message(status_msg, text)
@@ -422,8 +480,15 @@ async def run_rclone_search(status_msg, args, user_id, cmd_message=None):
     """Search the cached index and render the first page into ``status_msg``."""
     if await _remote_missing(None, status_msg):
         return
-    query, file_type, min_size, max_size, date_filter = parse_search_args(args)
     usage = "Usage: <code>/list &lt;query&gt; [--type mkv] [--min 1GB] [--max 10GB] [--date 7d]</code>"
+
+    try:
+        query, file_type, min_size, max_size, date_filter = parse_search_args(args)
+    except ValueError as e:
+        await edit_message(
+            status_msg, f"<b>✦ INVALID COMMAND</b>\n{usage}\n\n<i>{escape(str(e))}</i>"
+        )
+        return
 
     if query and not is_valid_query(query):
         await edit_message(
@@ -457,11 +522,12 @@ async def run_rclone_search(status_msg, args, user_id, cmd_message=None):
         search_text += f"\n<b>Filters</b> : {escape(', '.join(filters_applied))}"
     await edit_message(status_msg, search_text + " ...")
 
-    files = await sync_to_async(search_files)
-    matched_files = (
-        apply_filters(files, query, file_type, min_size, max_size, date_filter)
-        if files
-        else []
+    files = await search_files()
+    if files is None:
+        await edit_message(status_msg, "<b>✦ CANNOT FETCH REMOTE INDEX</b>")
+        return
+    matched_files = await sync_to_async(
+        apply_filters, files, query, file_type, min_size, max_size, date_filter
     )
     if not matched_files:
         await edit_message(
@@ -502,8 +568,8 @@ async def rcrefreshindex_command(_, message):
     if await _remote_missing(message):
         return
     status = await send_message(message, "<i>Forcing global index refresh...</i>")
-    files = await sync_to_async(refresh_global_index, True)
-    if not files:
+    files = await search_files(force=True)
+    if files is None:
         await edit_message(status, "<b>✦ INDEX REFRESH FAILED</b>")
         return
     await edit_message(
@@ -540,22 +606,24 @@ async def latest_uploads(_, message):
     user_id = message.from_user.id
     fetching_msg = await send_message(message, "<i>Fetching latest uploads...</i>")
 
-    files = await sync_to_async(search_files)
-    if not files:
+    files = await search_files()
+    if files is None:
         await edit_message(fetching_msg, "<b>✦ UNABLE TO FETCH FILES FROM REMOTE</b>")
         return
 
     oldest = datetime.min.replace(tzinfo=UTC)
-    file_list = sorted(
-        (f for f in files if not f.get("IsDir", False)),
-        key=lambda f: _mod_time(f) or oldest,
-        reverse=True,
+    file_list = await sync_to_async(
+        lambda: nlargest(
+            LATEST_LIMIT,
+            (f for f in files if not f.get("IsDir", False)),
+            key=lambda f: _mod_time(f) or oldest,
+        )
     )
     if not file_list:
         await edit_message(fetching_msg, "<b>✦ NO FILES FOUND IN REMOTE</b>")
         return
 
-    cache_key = f"latest{user_id}"
+    cache_key = uuid4().hex[:8]
     _cache_results(
         cache_key,
         {
@@ -591,18 +659,38 @@ async def rclstorage_command(_, message):
         return
 
     used, free, total = storage
-    percent = (used / total * 100) if total else 0
-    bar_len = 12
-    filled = int(bar_len * percent / 100)
-    bar = "█" * filled + "░" * (bar_len - filled)
+    usage = ""
+    if total > 0 and used >= 0:
+        percent = used / total * 100
+        bar_len = 12
+        filled = min(bar_len, int(bar_len * percent / 100))
+        bar = "█" * filled + "░" * (bar_len - filled)
+        usage = f"\n\n<b>Usage</b> : <code>{bar}</code> <b>{percent:.2f}%</b>"
     await edit_message(
         status_msg,
         "<b>✦ RCLONE STORAGE</b>\n"
         f"<b>Used</b> : {format_size(used)}\n"
         f"<b>Free</b> : {format_size(free)}\n"
-        f"<b>Total</b> : {format_size(total)}\n\n"
-        f"<b>Usage</b> : <code>{bar}</code> <b>{percent:.2f}%</b>",
+        f"<b>Total</b> : {format_size(total)}{usage}",
     )
+
+
+def find_delete_targets(files, target):
+    """Entries whose name or path is ``target``, else those whose name contains it.
+
+    Entries inside a matched folder are left out: purging the folder removes them.
+    """
+    wanted, partial = target.strip("/").lower(), normalize(target.strip("/"))
+    found = [f for f in files if wanted in (f["Path"].lower(), f["Name"].lower())] or [
+        f for f in files if partial in normalize(f["Name"])
+    ]
+    folders = {f["Path"] for f in found if f.get("IsDir")}
+    targets = {
+        f["Path"]: f
+        for f in found
+        if not any(str(p) in folders for p in PurePosixPath(f["Path"]).parents)
+    }
+    return list(targets.values())
 
 
 @new_task
@@ -619,21 +707,39 @@ async def rcldelete_command(_, message):
         )
         return
     target_query = parts[1].strip()
+    if not is_valid_query(target_query):
+        await send_message(message, "<b>✦ INVALID NAME</b>")
+        return
+    remote = _remote()
     searching_msg = await send_message(
         message, f"<i>Searching for</i> <code>{escape(target_query)}</code> ..."
     )
 
-    files = await sync_to_async(search_files)
-    if not files:
+    files = await search_files()
+    if files is None or remote != _remote():
         await edit_message(searching_msg, "<b>✦ CANNOT FETCH REMOTE INDEX</b>")
         return
 
-    matched = [f for f in files if match_file(target_query, Path(f["Path"]).name)]
+    matched = await sync_to_async(find_delete_targets, files, target_query)
     if not matched:
         await edit_message(
             searching_msg,
             "<b>✦ NO RESULTS FOUND</b>\n"
             f"<i>No files/folders match</i> <code>{escape(target_query)}</code>.",
+        )
+        return
+
+    listing = "\n".join(
+        f"{'📁' if f.get('IsDir') else '📄'} <code>{escape(f['Path'])}</code>"
+        for f in matched[: DELETE_TARGET_LIMIT + 1]
+    )
+    # The approver must see everything that would be deleted.
+    if len(matched) > DELETE_TARGET_LIMIT or len(listing) > 3000:
+        await edit_message(
+            searching_msg,
+            "<b>✦ TOO MANY MATCHES</b>\n"
+            f"<i>{len(matched)} files/folders match</i> <code>{escape(target_query)}</code>. "
+            "<i>Send the full name or path instead.</i>",
         )
         return
 
@@ -643,8 +749,13 @@ async def rcldelete_command(_, message):
     approvers = {Config.OWNER_ID, *sudo_users} - {0}
     mentions = " ".join(f'<a href="tg://user?id={uid}">{uid}</a>' for uid in approvers)
 
+    now = monotonic()
+    for old in [k for k, r in pending_deletions.items() if r["expires"] < now]:
+        del pending_deletions[old]
     key = uuid4().hex[:16]
     pending_deletions[key] = {
+        "expires": now + DELETE_REQUEST_TTL,
+        "remote": remote,
         "requester_id": user.id,
         "requester": requester,
         "matches": matched,
@@ -660,52 +771,58 @@ async def rcldelete_command(_, message):
         f"<b>Target</b> : <code>{escape(target_query)}</code>\n"
         f"<b>Folders</b> : {folders} | <b>Files</b> : {len(matched) - folders} | "
         f"<b>Total</b> : {len(matched)}\n\n"
+        f"{listing}\n\n"
         "<i>Owner or sudo users, please confirm deletion below.</i>\n"
         f"{mentions}",
         buttons.build_menu(2),
     )
 
 
-def _delete_matches(matches):
-    """Purge folders first, then delete files not inside a purged folder (blocking)."""
-    remote = _remote()
-    deleted_folders = set()
-    deleted_files = skipped_files = 0
+def _delete_matches(remote, matches):
+    """Purge folders and delete single files (blocking). Return (deleted, failed)."""
+    deleted = []
     for f in matches:
-        if not f.get("IsDir"):
+        path = f["Path"].strip("/")
+        if not path:
             continue
+        # deletefile, unlike delete, can never empty a folder of the same name.
+        action = "purge" if f.get("IsDir") else "deletefile"
         if (
             run_rclone_command(
-                [BinConfig.RCLONE_NAME, "--config", "rclone.conf", "purge", f"{remote}{f['Path']}"],
-                description="Rclone purge folder",
+                [
+                    BinConfig.RCLONE_NAME,
+                    "--config",
+                    "rclone.conf",
+                    action,
+                    remote_path(path, remote),
+                ],
+                description=f"Rclone {action}",
             )
             is not None
         ):
-            deleted_folders.add(f["Path"])
-    for f in matches:
-        if f.get("IsDir"):
-            continue
-        file_path = f["Path"]
-        if any(file_path.startswith(folder + "/") for folder in deleted_folders):
-            skipped_files += 1
-            continue
-        if (
-            run_rclone_command(
-                [BinConfig.RCLONE_NAME, "--config", "rclone.conf", "delete", f"{remote}{file_path}"],
-                description="Rclone delete file",
-            )
-            is not None
-        ):
-            deleted_files += 1
-    refresh_global_index(force=True)
-    return len(deleted_folders), deleted_files, skipped_files
+            deleted.append(f)
+    return deleted, len(matches) - len(deleted)
+
+
+def _forget_deleted(paths):
+    """Drop deleted entries, and everything below them, from the index."""
+    if _index["files"] is not None:
+        below = tuple(f"{path}/" for path in paths)
+        _index["files"] = [
+            f
+            for f in _index["files"]
+            if f["Path"] not in paths and not f["Path"].startswith(below)
+        ]
+    get_folder_size.cache_clear()
+    _storage_cache["value"] = None
 
 
 @new_task
 async def rcl_delete_callback(_, query):
     _, action, key = query.data.split(maxsplit=2)
     request = pending_deletions.get(key)
-    if request is None:
+    if request is None or request["expires"] < monotonic():
+        pending_deletions.pop(key, None)
         await query.answer("This delete request has expired.", show_alert=True)
         return
     is_sudo = await CustomFilters.sudo("", query)
@@ -727,13 +844,22 @@ async def rcl_delete_callback(_, query):
     await query.answer()
     await edit_message(query.message, "<i>Deleting... Please wait...</i>")
     await delete_message(request["cmd"])
-    folders, files, skipped = await sync_to_async(_delete_matches, request["matches"])
+    deleted, failed = await sync_to_async(
+        _delete_matches, request["remote"], request["matches"]
+    )
+    # Under the lock, so a refresh that listed them before the delete is corrected.
+    async with _index_lock:
+        if _index["remote"] == request["remote"]:
+            _forget_deleted({f["Path"] for f in deleted})
+        if failed:
+            _index["loaded"] = -INDEX_TTL
+    folders = sum(1 for f in deleted if f.get("IsDir"))
     await edit_message(
         query.message,
-        "<b>✦ DELETION COMPLETED</b>\n"
+        f"<b>✦ DELETION {'COMPLETED' if deleted else 'FAILED'}</b>\n"
         f"<b>Deleted folders</b> : {folders}\n"
-        f"<b>Deleted files</b> : {files}\n"
-        f"<b>Skipped files</b> : {skipped}\n\n"
+        f"<b>Deleted files</b> : {len(deleted) - folders}\n"
+        f"<b>Failed</b> : {failed}\n\n"
         f"<i>Requested by {escape(request['requester'])}</i>",
     )
 
@@ -760,6 +886,8 @@ async def rcl_pagination_callback(_, query):
         await query.answer("Search expired. Please search again.", show_alert=True)
         return
     page = int(action)
+    # Answer first: sizing a folder can outlive the callback.
+    await query.answer(f"Page {page + 1}/{page_bounds(len(entry['files']), page)[2]}")
     reply, total_pages = await sync_to_async(
         create_result_text,
         entry["files"],
@@ -768,7 +896,6 @@ async def rcl_pagination_callback(_, query):
         entry["filters"],
         entry["highlight"],
     )
-    await query.answer(f"Page {page + 1}/{total_pages}")
     await edit_message(
         query.message,
         reply,

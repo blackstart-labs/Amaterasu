@@ -31,6 +31,7 @@ from ...core.config_manager import BinConfig
 from .bot_utils import cmd_exec, sync_to_async
 from .rust_bridge import probe_document_type
 from .files_utils import get_mime_type, is_archive, is_archive_split
+from .merge_media import comparable_probes, merge_copy, merge_encode
 from .status_utils import time_to_seconds
 
 
@@ -171,11 +172,11 @@ async def download_image_thumb(url):
         LOGGER.error(f"Error downloading thumb from URL: {e}")
         return ""
 
-async def download_custom_thumb(url):
+async def download_custom_thumb(url, user_id=0):
     if url.startswith(("https://t.me/", "https://telegram.me/", "tg://")):
         try:
             from ..telegram_helper.message_utils import get_tg_link_message
-            msg, _ = await get_tg_link_message(url)
+            msg, _ = await get_tg_link_message(url, user_id)
             if isinstance(msg, list):
                 msg = msg[0]
             if msg and (getattr(msg, "photo", None) or getattr(msg, "document", None)):
@@ -1024,7 +1025,10 @@ _MERGE_STREAM_FIELDS = (
 
 
 def _merge_stream_signature(probe, *, av_only=False):
-    """Fields that must match for stream copy or the validated Matroska append."""
+    """Fields that must match for stream copy or the validated Matroska append.
+
+    With av_only, leave out what an appended Matroska track may change safely.
+    """
     signatures = []
     for stream in probe.get("streams") or []:
         stream_type = stream.get("codec_type")
@@ -1049,13 +1053,31 @@ def _merge_stream_signature(probe, *, av_only=False):
                 # different derived rationals (for example 24000/1001 and
                 # 2997/125). Compare milliframes, not the raw strings.
                 frame_rate = round(parsed_rate, 3)
-        # Matroska appends preserve x26x headers and verify every decoded frame.
-        signatures.append(
-            tuple(
-                None if av_only and stream_type == "video" and key == "extradata_hash"
-                and stream.get("codec_name") in {"h264", "hevc"} else stream.get(key)
+        if av_only:
+            codec = stream.get("codec_name")
+            ignored = {"level", "field_order", "chroma_location", "bits_per_raw_sample", "time_base"}
+            # Matroska appends preserve these headers and verify every decoded frame.
+            if codec in {"h264", "hevc", "av1"}:
+                ignored |= {"extradata_hash", "profile"}
+            # These hold per-file details, not the format, which is compared below.
+            elif codec in {"aac", "flac", "opus"}:
+                ignored.add("extradata_hash")
+                if codec == "flac":
+                    ignored.remove("bits_per_raw_sample")
+            values = {
+                key: None if value in {"unknown", "unspecified", "reserved"} else value
                 for key in _MERGE_STREAM_FIELDS
-            )
+                if (value := None if key in ignored else stream.get(key)) is not None
+            }
+            if stream_type == "video":
+                values.setdefault("color_range", "pc" if str(stream.get("pix_fmt")).startswith("yuvj") else "tv")
+                values.setdefault("sample_aspect_ratio", "1:1")
+                if values["sample_aspect_ratio"] == "0:1":
+                    values["sample_aspect_ratio"] = "1:1"
+            stream = values | {"side_data_list": stream.get("side_data_list")}
+            frame_rate = None
+        signatures.append(
+            tuple(stream.get(key) for key in _MERGE_STREAM_FIELDS)
             + (
                 frame_rate,
                 tuple(
@@ -1115,7 +1137,6 @@ def _merge_mismatch_reason(reference, signature, position):
 
 
 async def check_merge_compatibility(files, *, av_only=False, require_compatible=True):
-    reference = None
     probes = []
     for offset in range(0, len(files), 4):
         batch = await gather(
@@ -1127,17 +1148,25 @@ async def check_merge_compatibility(files, *, av_only=False, require_compatible=
             duration = _probe_duration(probe)
             if duration <= 0:
                 return None, f"Item {position} has no finite duration."
-            signature = _merge_stream_signature(probe, av_only=av_only)
-            if not any(item[0] == "video" for item in signature):
+            if not any(
+                stream.get("codec_type") == "video"
+                and not (stream.get("disposition") or {}).get("attached_pic")
+                for stream in probe.get("streams") or []
+            ):
                 return None, f"Item {position} has no playable video stream."
+            probes.append(probe)
+    if require_compatible and probes:
+        reference = None
+        for position, probe in enumerate(comparable_probes(probes) if av_only else probes, start=1):
+            signature = _merge_stream_signature(probe, av_only=av_only)
             if reference is None:
                 reference = signature
-            elif require_compatible and signature != reference:
+            elif signature != reference:
                 return None, (
                     f"{_merge_mismatch_reason(reference, signature, position)} "
-                    "The merge was stopped instead of silently re-encoding it."
+                    "The merge was stopped instead of silently re-encoding it. "
+                    "Use --merge -en to convert the videos to one format."
                 )
-            probes.append(probe)
     return probes, ""
 
 
@@ -1990,7 +2019,9 @@ class FFMpeg:
         ):
             custom_thumb_path = None
         elif cover_url:
-            custom_thumb_path = await download_custom_thumb(cover_url)
+            custom_thumb_path = await download_custom_thumb(
+                cover_url, getattr(self._listener, "user_id", 0)
+            )
             if not custom_thumb_path or not await aiopath.isfile(custom_thumb_path):
                 LOGGER.error("The profile poster could not be downloaded. Check Telegram message access or the image URL.")
                 return False
@@ -2486,8 +2517,7 @@ class FFMpeg:
                 return False, error
         self._total_time = sum(_probe_duration(probe) for probe in probes)
         self._listener.subsize = sum(ospath.getsize(file_) for file_ in files)
-        from .merge_media import merge_copy, merge_encode
-
+        self._listener.merge_progress = self._set_progress_percent
         if profile is not None:
             try:
                 normalized, warnings = normalize_encode_profile(profile)
@@ -2603,7 +2633,9 @@ class FFMpeg:
                     await remove(output)
 
         while i <= parts or start_time < duration - 4:
-            out_path = f_path.replace(file_, f"{base_name}.part{i:03}{extension}")
+            out_path = ospath.join(
+                ospath.dirname(f_path), f"{base_name}.part{i:03}{extension}"
+            )
             cmd = [
                 "taskset",
                 "-c",

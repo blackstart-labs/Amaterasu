@@ -31,7 +31,7 @@ jobs:
           cache-dependency-path: web/ui/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run check -- --threshold error
-      - run: node --test ../../tests/encode_profile_model.test.mjs
+      - run: node --test ../../tests/encode_profile_model.test.mjs ../../tests/player_runtime.test.cjs
       - run: npm run build
 
   go-sidecar:
@@ -45,49 +45,23 @@ jobs:
       - run: go test -race ./...
         working-directory: go-engine
 
-  filetolink:
-    name: FileToLink cache, library and ZIP checks
+  tests:
+    name: Python tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-      - name: Install focused test dependencies
-        run: python -m pip install pytest pytest-asyncio fastapi==0.168.5 httpx aiofiles wzgram==3.1.8
-      - name: Test media storage and range streaming
-        run: python -m pytest tests/test_filetolink_library.py tests/test_adaptive_tg_stream.py tests/test_go_bridge.py tests/test_rust_bridge.py
-
-  merge-media:
-    name: Linux Merge Regression Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-      - name: Install merge test dependencies
+      - name: Install media tools and dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg mkvtoolnix
-          python -m pip install pytest pytest-asyncio "$(grep '^fonttools==' requirements.txt)"
-      - name: Exercise real media and merged-only delivery
-        run: |
-          python - <<'PY'
-          import sys
-          from pathlib import Path
-          from types import ModuleType
-          import pytest
-
-          # Load the real helpers without starting unrelated bot services.
-          for name in ("bot", "bot.helper", "bot.helper.ext_utils"):
-              package = ModuleType(name)
-              package.__path__ = [str(Path(*name.split(".")).resolve())]
-              sys.modules[name] = package
-          raise SystemExit(pytest.main(["-q", "tests/test_merge_media.py", "tests/test_merge_upload_scope.py"]))
-          PY
+          sudo apt-get install -y ffmpeg mkvtoolnix libmagic1
+          python -m pip install -r requirements-dev.txt -c requirements.lock
+      # One process per file: many tests replace modules in sys.modules.
+      - name: Run every test file
+        run: ls tests/test_*.py | xargs -P 4 -I{} sh -c 'python -m pytest -q {} > {}.log 2>&1; code=$?; cat {}.log; exit $code'
 
   smoke:
     name: Smoke Checks
@@ -102,32 +76,9 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install test runner
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install pytest pytest-asyncio lxml
-
       - name: Compile Python sources
         run: |
-          paths="bot web config_sample.py cron_boot.py update.py git_runtime.py scripts/git_as_repo_owner.py"
-          if [ -d tests ]; then
-            paths="$paths tests"
-          fi
-          python -m compileall $paths
-
-      - name: Run lightweight smoke tests
-        run: |
-          test_files=""
-          for file in tests/test_config.py tests/test_security.py tests/test_multimedia_stack.py tests/test_encoding_playback_safety.py; do
-            if [ -f "$file" ]; then
-              test_files="$test_files $file"
-            fi
-          done
-          if [ -z "$test_files" ]; then
-            echo "No lightweight smoke test files found in this branch; skipping pytest."
-            exit 0
-          fi
-          python -m pytest -v $test_files
+          python -m compileall bot web tests config_sample.py update.py git_runtime.py scripts/git_as_repo_owner.py
 
       - name: Report ruff findings
         continue-on-error: true

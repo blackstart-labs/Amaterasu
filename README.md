@@ -655,7 +655,7 @@ Troubleshooting:
 
 ## 🔧 Configuration Reference
 
-All variables go inside `config.py`. Copy `config_sample.py` as your starting template. In Telegram, `/bsetting` organizes these variables by feature category and also provides an alphabetical **All Variables** view; shared values such as `BASE_URL` live under **General**.
+All variables go inside `config.py`. Copy `config_sample.py` as your starting template. In Telegram, `/bsetting` organizes these variables by feature category and also provides an alphabetical **All Variables** view; shared values such as `BASE_URL` live under **General**. Secret values are shown to the owner only: on the page in the owner's private chat with the bot, and through **View Value** in a group. Sudo users see `<hidden>`.
 
 ### 1. Required (Mandatory)
 
@@ -671,7 +671,7 @@ All variables go inside `config.py`. Copy `config_sample.py` as your starting te
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `USER_SESSION_STRING` | `str` | `""` | WZGram-compatible session string for a user account. Required for restricted content downloads and uploads >2 GB |
+| `USER_SESSION_STRING` | `str` | `""` | WZGram-compatible session string for a user account. Required for restricted content downloads and uploads >2 GB. Only sudo users can fetch messages from this account's one-to-one chats, and private groups only work for sudo users and members of the group |
 | `HELPER_TOKENS` | `str` | `""` | Space-separated helper bot tokens used by HyperDL/HyperUP parallel Telegram transfers |
 | `USE_HELPER_BOTS_FOR_FILETOLINK` | `bool` | `True` | Also use `HELPER_TOKENS` as FileToLink stream workers. Set `False` if helpers cannot read the effective BIN channel |
 | `FILETOLINK_ADAPTIVE_STREAMING` | `bool` | `True` | Use the WZML-X adaptive MTProto range engine; automatically falls back to WZGram's native streamer before response bytes start |
@@ -689,6 +689,7 @@ All variables go inside `config.py`. Copy `config_sample.py` as your starting te
 | `VERIFY_TIMEOUT` | `int` | `0` | Verification timeout in seconds |
 | `LOGIN_PASS` | `str` | `""` | Password for `/login` command (restricts unauthorized access) |
 | `SET_COMMANDS` | `bool` | `True` | If `True`, registers bot commands in Telegram's command menu |
+| `AUTO_RESTART` | `bool` | `True` | Restart every day at 06:00. It waits until no task (including seeding) is running |
 | `TIMEZONE` | `str` | `""` | Timezone for messages and the daily 06:00 automatic restart (e.g., `Asia/Dhaka`) |
 | `USER_SESSION_KEY_TTL` | `int` | `43200` | Seconds a per-user session stays unlocked after its passphrase is entered (12 hours) |
 | `USER_SESSION_IDLE` | `int` | `600` | Seconds an idle per-user session client stays connected before it is stopped |
@@ -925,7 +926,7 @@ All limits are in **GB**. Set `0` to disable the limit.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `YT_DLP_OPTIONS` | `str` | `""` | Default yt-dlp options in JSON format |
+| `YT_DLP_OPTIONS` | `str` | `""` | Default yt-dlp options in JSON format. Users without sudo can only use safe yt-dlp options of their own |
 | `YT_DESP` | `str` | `""` | Default description for YouTube uploads |
 | `YT_TAGS` | `list` | `[]` | Default tags for YouTube uploads |
 | `YT_CATEGORY_ID` | `int` | `0` | YouTube category ID |
@@ -958,11 +959,7 @@ All limits are in **GB**. Set `0` to disable the limit.
 | `CHANNEL` | `bool` | `False` | Enable channel mode |
 | `MULTI_TOKEN1..50` | `str` | `""` | Optional dedicated FileToLink bot tokens for load balancing |
 | `AUTO_PROVISION_STREAM_BOTS` | `bool` | `False` | Use `USER_SESSION_STRING` at startup to add and promote configured FileToLink workers in the effective BIN channel and `LEECH_DUMP_CHAT`; provisioning is skipped if unavailable. |
-| `TOKEN_ENABLED` | `bool` | `False` | Reserved legacy setting; FileToLink URLs are always signed |
-| `TOKEN_TTL_HOURS` | `int` | `0` | Reserved legacy setting; route tokens currently do not expire |
 | `SHORTEN_ENABLED` | `bool` | `False` | Enable URL shortening for stream links |
-| `GLOBAL_RATE_LIMIT` | `bool` | `False` | Reserved legacy setting; not currently enforced |
-| `RATE_LIMIT_ENABLED` | `bool` | `False` | Reserved legacy setting; not currently enforced |
 | `DISABLE_STREAM` | `bool` | `False` | Stop new FileToLink links from being generated. Existing links keep working |
 
 `FILETOLINK_ADAPTIVE_STREAMING` enables latency-first playback chunks, adaptive ordered request windows, duplicate-chunk coalescing, file-reference refresh, and bounded worker failover. If the direct engine cannot initialize, Amaterasu falls back to WZGram's native streamer before sending response bytes. `FILETOLINK_GETFILE_CONCURRENCY` caps in-flight Telegram chunk requests per stream bot (default `8`), while `FILETOLINK_PREFETCH_CHUNKS` controls the maximum ordered look-ahead per transfer (default `4`). These values can be changed from `/bsetting`; the web stream service restarts automatically so the new values take effect immediately. Active transfers automatically receive a smaller prefetch window so simultaneous users share each worker fairly. `FILETOLINK_CACHE_MAX_MB` caps a single cached file (default `256`) and `FILETOLINK_CACHE_TOTAL_MAX_MB` caps total cache usage (default `2048`). Complete live responses populate the cache directly without a second Telegram download. Use `/link status` to inspect stream clients, tuning, storage config, and cache usage.
@@ -978,7 +975,6 @@ All limits are in **GB**. Set `0` to disable the limit.
 | `CLOUDFLARE_TUNNEL_TARGET` | `str` | `""` | Local URL exposed by the tunnel. Empty uses `http://127.0.0.1:PORT` |
 | `CLOUDFLARE_TUNNEL_METRICS` | `str` | `"127.0.0.1:49312"` | Local cloudflared metrics listener |
 | `CLOUDFLARE_TUNNEL_AUTO_URL` | `bool` | `True` | Auto-fill quick tunnel URL into `BASE_URL` |
-| `WORKERS` | `int` | `0` | Number of Uvicorn worker processes |
 | `LOGIN_PASS` | `str` | `""` | Optional web UI login password (separate from `WEB_ACCESS_PASSWORD`). When set, all non-public web routes require a `session_token` cookie obtained via `/login`. When empty, no login is required. `WEB_ACCESS_PASSWORD` protects file download links; `LOGIN_PASS` protects the web UI admin panel. |
 
 #### Web UI Access
@@ -1046,7 +1042,7 @@ Each pattern is a Python regex. Invalid patterns are skipped with a warning. If 
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `NAME_SWAP` | `str` | `""` | Default name substitution rules |
-| `FFMPEG_CMDS` | `dict` | `{}` | Pre-defined FFmpeg command presets |
+| `FFMPEG_CMDS` | `dict` | `{}` | Pre-defined FFmpeg command presets. Users can save their own in `/usetting`; without sudo, a command may only read and write the task's own files |
 | `UPLOAD_PATHS` | `dict` | `{}` | Named upload path shortcuts |
 | `DISABLE_LEECH` | `bool` | `False` | Disable all leech functionality |
 | `DISABLE_BULK` | `bool` | `False` | Disable bulk download feature |
@@ -1243,8 +1239,8 @@ credentials or perform account writes.
 | `/ytdl` | `/y` | Download from YouTube or 1800+ sites via yt-dlp → upload to cloud |
 | `/clone` | `/cl` | Copy a Google Drive / Rclone file or folder directly to your drive, or copy Telegram messages to other chats ([Telegram Clone](#telegram-clone)) |
 | `/qbstreammirror` | `/qsm` | [Staged torrent](#staged-torrents) mirror: downloads, uploads and deletes the torrent in batches that fit free disk |
-| `/seedrlink` | `/slink`, `/srlink` | Get direct HTTP download links for files in your Seedr.cc account |
-| `/seedrclean` | `/sclean`, `/seedrdel` | Delete everything in your Seedr.cc account |
+| `/seedrlink` | `/slink`, `/srlink` | Download a magnet or `.torrent` in your Seedr.cc account and get direct HTTP links |
+| `/seedrclean` | `/sclean`, `/seedrdel` | List your Seedr.cc files and delete one or all of them |
 
 <a id="leech-commands"></a>
 
@@ -1536,6 +1532,7 @@ Smart Auto Rename goes one step further than templates. It reads the release nam
 - **When it runs:** after extraction and compression, before splitting. It is skipped for zipped tasks, tasks with `-n`, and tasks with a name swap.
 - **Per task:** `-ssar` skips it. `-id tt18224594` (or an IMDb / TMDb URL) forces the title and adds a clickable IMDb / TMDb link to the caption.
 - **Split parts** keep the metadata of their parent file.
+- **When unsure, it does nothing:** samples, trailers, dated shows, split parts and names without a clear title keep their name, and a lookup result is used only when its title really matches.
 
 **Extra caption placeholders** for `LEECH_CAPTION` and your user caption:
 
@@ -1809,7 +1806,8 @@ The above profile was built entirely through visual dropdowns and selectors — 
 
 ## 🔐 Google Token Generator (Web UI)
 
-Send `/tokengen` as an authorized user. The bot replies with a private, signed
+Send `/tokengen` in your private chat with the bot. Any Telegram user can use it,
+no authorization needed. The bot replies with a private, signed
 link that expires after 15 minutes; run the command again whenever you need a
 fresh link. The page is dedicated to that Telegram user and provides:
 
@@ -1887,7 +1885,8 @@ public repository, paste them in chat, or share them with anyone.
 
 ## Telegram Session Generator (Web UI)
 
-Send `/sessiongen` as an authorized user. The bot returns a private, signed
+Send `/sessiongen` in your private chat with the bot. Any Telegram user can use it,
+no authorization needed. The bot returns a private, signed
 link bound to your Telegram user ID. The link expires after 15 minutes.
 
 The page collects your Telegram API ID and API hash, phone number, login code,
@@ -2021,16 +2020,17 @@ Examples:
 /mirror FOLDER_LINK --merge -en my_av1_preset -n "Season 01.mkv"
 ```
 
-Using `-en` does not encode every episode separately. Amaterasu merges the
-ordered timeline first and runs one encoding job on the result. If you use
+Using `-en` decodes every video once and encodes one timeline. Lists longer
+than six videos are encoded in groups with the same settings and joined
+without a second encode, so memory use stays level. The largest video sets the
+picture size unless the preset does; others are fitted with black bars. If you use
 `-en` without a preset name, the normal encoding preset menu is shown.
 
 > [!IMPORTANT]
-> Stream copy requires compatible video and audio layouts. With `-en`, the
-> continuous encoder can normalize supported video codec and resolution
-> differences while retaining the original selectable subtitle tracks.
-> Unsupported audio layout, color/HDR, or profile differences stop the merge
-> with an explicit error instead of silently dropping a track.
+> The fast merge needs the same video codec, resolution, and audio format in
+> every file. Use `-en` when they differ: it converts codecs, resolutions,
+> frame rates, audio channels, and SDR colors to one format and keeps the
+> selectable subtitle tracks. HDR and SDR videos cannot be mixed.
 
 #### Arrange the order while downloading
 
@@ -2096,34 +2096,46 @@ order in the web planner while they download.
   parts until the final file passes media validation.
 - The final duration and track layout are checked, and bounded video/audio
   playback samples are decoded near the start, middle, and end.
-- Compatible H.264 and HEVC episodes may have different video headers. The copy
-  merge preserves each episode's headers and verifies every decoded video frame
-  against the sources before publishing. These jobs take extra verification
-  time; they do not re-encode the output. Audio configuration, resolution, codec,
-  frame rate, and color settings must still match.
+- H.264, HEVC, and AV1 episodes may have different video headers, profiles, or
+  levels. The copy merge preserves each episode's headers and verifies every
+  decoded video frame against the sources before publishing. These jobs take
+  extra verification time; they do not re-encode the output. Codec, resolution,
+  pixel format, labelled colors, and audio format must still match. Frame rate,
+  container, language labels, and track order may differ.
+- Audio tracks are paired by language, so a file with English first and one with
+  Japanese first still join correctly. With `-en`, a video that lacks an audio
+  track uses its first one there, or silence if it has none.
+- Anything that had to be left out or changed is listed as a **Merge Note** in
+  the completion message.
+- Release samples (`Sample/` folders, `name-sample.mkv`) are left out.
 - Each source becomes a chapter in the MKV, making episodes or playlist items
   easier to navigate.
 - Compatible embedded subtitles and font attachments are preserved with
   corrected timeline offsets.
 - SRT tracks with matching languages and roles continue across episodes in one
   selectable track, including gaps where an episode has no subtitles. ASS tracks
-  with matching script settings are also joined; each episode keeps its styles,
-  colors, fonts, positioning, and named style resets.
+  are also joined; each episode keeps its styles, colors, fonts, positioning, and
+  named style resets. A script made for another resolution is rescaled to match.
+- Captions that run past the end of their video are cut there, so they never
+  appear over the next one.
 - Different episode font packs may use the same internal font names. The merger
   gives conflicting packs unique names and updates ASS styles and inline font
   references, preserving each episode's glyphs and keeping all required fonts.
 - Episode titles and editor metadata do not create separate subtitle tracks.
   A dialogue track continues across the merged timeline, so you select it once.
-  If matching text tracks have genuinely incompatible ASS rendering settings or
-  unreadable events, the merge stops with a reason instead of publishing separate
-  episode tracks. Distinct languages, forced signs, mixed formats and bitmap
-  subtitles remain separate choices. Subtitles are never burned in or silently
-  converted to another format.
+  If ASS tracks have rendering rules that cannot be combined, they stay separate
+  tracks and a Merge Note says so. Distinct languages, forced signs, mixed formats
+  and bitmap subtitles remain separate choices. Subtitles are never burned in.
+  MP4 text, SAMI, and MicroDVD subtitles become SRT because MKV cannot hold them,
+  and WebVTT becomes SRT when it is joined across videos.
 - Only the combined video, or its required Telegram split parts, is uploaded.
   Downloaded episode sources are kept out of the upload directory.
-- Recognized external subtitle sidecars such as `.srt`, `.ass`, or `.vtt` are
-  associated with their video and merged with the same chapter offset. Missing,
-  ambiguous, or incomplete sidecar pairs stop the task with a clear error.
+- External subtitles such as `.srt`, `.ass`, `.vtt`, or `.sup` are added to their
+  video. A file matches when it is named like the video (`Show.S01E01.en.srt`,
+  `Show.S01E01.English.srt`), sits in a folder named like the video, or has the
+  same `S01E01` number, including inside a `Subs/` folder. Older text encodings
+  and damaged captions are repaired. Files that match no single video or cannot
+  be read are left out and listed in a Merge Note.
 - Cover art embedded in source videos is omitted from the merged MKV. Use `-t`
   if you want to set the upload thumbnail for this task.
 - Hard cuts are used between videos; transitions are not added.
@@ -2138,10 +2150,9 @@ combine.
 #### When a merge is rejected
 
 The most common cause is that one source was created with different media
-settings. For the best result, use files from the same series, release, camera,
-or export profile. If Amaterasu reports a mismatch, make the named property
-consistent first—for example resolution, codec, frame rate, audio channel
-layout, or subtitle streams—and retry the command.
+settings, such as another resolution, codec, or audio channel layout. The error
+names the difference. Run the command again with `--merge -en PRESET` to convert
+the videos to one format, or use files from the same release.
 
 Do not remove `--merge` and manually concatenate incompatible files with stream
 copy. The compatibility check exists to prevent timestamp problems, missing
@@ -2153,7 +2164,7 @@ The bot can download files from Telegram links directly:
 
 ```
 /mirror https://t.me/channel_name/123          # Public channel
-/mirror tg://openmessage?user_id=123&message_id=456   # Private message
+/mirror tg://openmessage?user_id=123&message_id=456   # Private message (sudo only)
 /mirror https://t.me/c/123456/789              # Private channel (needs USER_SESSION_STRING)
 /mirror https://t.me/channel_name/100-150      # Range download (messages 100 to 150)
 ```
@@ -2198,7 +2209,7 @@ Amaterasu includes a built-in FastAPI web server that converts any Telegram file
 2. The bot generates a direct download URL and a streaming URL.
 3. These links are **seekable** (HTTP 206 Range Requests), meaning you can play videos directly in VLC, MX Player, or any browser without downloading the full file.
 
-For multiple consecutive files, reply to the first file and use `/link -i 10` to generate links for 10 files in one command.
+For multiple consecutive files, reply to the first file and use `/link -i 10` to generate links for 10 files in one command. Links arrive ten files per message, and the playlist button comes in the last message.
 
 Use `/link status` to check the active `BASE_URL`, stream bot pool, current stream loads, and FileToLink cache usage.
 
@@ -2246,7 +2257,7 @@ Overlapping ranges for the same anonymous client/resource are combined; HEAD, in
 
 - **`-m`** checks that all parts are present and playable, sorts the `.partNNN` files and trims the split overlap. The player then plays every part on one timeline and preloads the next part before the current one ends. This `-m` is unrelated to `-m` in `/mirror` and `/leech`.
 - **Expired or deleted links** return `410 Gone` on every route: watch, stream, download, poster, tracks, subtitles, playlist pages and playlist ZIPs. Expiring links are cached by browsers only until they expire.
-- **`DISABLE_STREAM = True`** stops new links from being made. Existing links keep working.
+- **`DISABLE_STREAM = True`** stops new links from being made. Existing links keep working and can still be deleted with `-d`.
 
 ### Multi-Token Load Balancing
 By default, tokens already configured in `HELPER_TOKENS` are reused as FileToLink workers, so they do not need to be entered again. Every helper must be able to read the effective BIN channel. Set `USE_HELPER_BOTS_FOR_FILETOLINK=False` to keep helpers dedicated to HyperDL/HyperUP.
@@ -2260,10 +2271,7 @@ Set `USE_LEECH_DUMP_AS_BIN_CHANNEL=True` to use `LEECH_DUMP_CHAT` for FileToLink
 |---|---|---|
 | Web Token Signing | `AMATERASU_WEB_SECRET` | Signs web interface tokens for file selection and web auth. If empty, Amaterasu falls back to `LOGIN_PASS`, then `BOT_TOKEN` |
 | Token Authentication | Always enabled | Generated stream URLs always contain a signed route token |
-| Token Expiry | `TOKEN_TTL_HOURS` | Reserved for compatibility; route tokens currently do not expire |
 | URL Shortening | `SHORTEN_ENABLED` | Shorten generated links via a URL shortener |
-| Global Rate Limit | `GLOBAL_RATE_LIMIT` | Reserved for compatibility; not currently enforced |
-| Session Rate Limit | `RATE_LIMIT_ENABLED` | Reserved for compatibility; not currently enforced |
 
 ---
 
@@ -2289,7 +2297,7 @@ Set `USE_LEECH_DUMP_AS_BIN_CHANNEL=True` to use `LEECH_DUMP_CHAT` for FileToLink
 Add `-seedr` to a mirror or leech command with a magnet, a `.torrent` URL or a replied `.torrent` file. Seedr downloads the torrent in its cloud, then Amaterasu fetches the files over plain HTTP. This helps when torrents are slow or blocked on your server.
 
 - Set `SEEDR_EMAIL` and `SEEDR_PASSWORD`, or add your own account in `/usetting` → Mirror → **Seedr Tools**. That panel also shows used space and can clear storage.
-- `/seedrlink` lists direct download links for your Seedr files. `/seedrclean` empties your Seedr account.
+- `/seedrlink` downloads a magnet or `.torrent` in Seedr and returns direct links. `/seedrclean` lists your Seedr torrents and folders and deletes one or all of them.
 - `SEEDR_LIMIT` caps the size in GB. `SEEDR_DELETE_FOLDER` removes the folder from Seedr after the download.
 
 <a id="alldebrid"></a>
@@ -2310,7 +2318,7 @@ Add `-ad` to resolve a host link, a magnet or a `.torrent` file through AllDebri
 /clone https://t.me/c/1234567890/1-300 -ct med -mn 1080p -xc sample
 ```
 
-- **Destinations:** `-ud` takes dump names, chat IDs (`id|topic`), `pm` or `all`. Without `-ud`, your Clone dump chats are used, then `LEECH_DUMP_CHAT`.
+- **Destinations:** `-ud` takes names from your Leech Dumps or Clone Settings, chat IDs (`id|topic`), `pm` or `all`. Without `-ud`, your Clone dump chats are used, then `LEECH_DUMP_CHAT`.
 - **Filters:** `-ct all|med|doc`, `-ex` extensions, `-mn` / `-xn` file-name regex, `-mc` / `-xc` caption regex. Defaults come from `CLONE_CONTENT_TYPE`, `CLONE_EXCLUDED_EXTENSIONS`, `CLONE_FILTERS` and `/usetting` → **Clone Settings**.
 - **Albums** stay together. FloodWait is retried. `-fwd` forwards with the "Forwarded from" header and is much cheaper for big ranges.
 - **Private chats** use your own [encrypted user session](#encrypted-user-sessions) when you have one. Chats that forbid forwarding are skipped, and the report lists `/leech` ranges to fetch them instead.
@@ -2347,7 +2355,7 @@ Set `RCLONE_REMOTE` to index a remote. The index is built with `rclone lsjson` a
 | `/recent` | Your recent searches |
 | `/latest` | Newest files, with pages |
 | `/rclstorage` | Used, free and total space (`rclone about`) |
-| `/rcldelete [query]` | Delete a file or folder; only owner / sudo can confirm |
+| `/rcldelete [name or path]` | Delete a file or folder. The matches are listed first; only owner / sudo can confirm |
 | `/rcrefreshindex` | Rebuild the index now (sudo) |
 
 With `STOP_DUPLICATE = True`, mirrors to an Rclone destination are checked against this index too, with Rclone and cloud links to the copies found. `STOP_DUPLICATE_MIN_SIZE` skips the check for small tasks, and `-ssd` / `-dup` skips it for one task.
@@ -2369,7 +2377,7 @@ Each user can store their own Telegram string session, so the bot can read priva
 - **Unlocking:** the key stays unlocked in memory for `USER_SESSION_KEY_TTL` seconds (12 hours). After that the bot asks for your passphrase in PM.
 - **Locking:** `/lockmysession` (or **Lock Now** in settings) wipes the key at once.
 - **Limits:** idle clients stop after `USER_SESSION_IDLE` seconds. At most `USER_SESSION_MAX_CLIENTS` run at once.
-- The global `USER_SESSION_STRING` keeps working as before.
+- The global `USER_SESSION_STRING` still covers channels and groups. Its one-to-one chats are for sudo users only, and private groups only for sudo users and group members.
 
 ### Settings Export & Import
 
@@ -2377,7 +2385,7 @@ The **Export** and **Import** buttons on the main `/usetting` page move your per
 
 - **Export** asks for a passphrase and sends back an encrypted `.json` file.
 - **Import** takes that file with the passphrase as its caption.
-- Permissions (`AUTH`, `SUDO`, `BLACKLIST`), file-backed settings (thumbnail, rclone config, token, cookies) and temporary tokens are never exported or imported.
+- Permissions (`AUTH`, `SUDO`, `BLACKLIST`), file-backed settings (thumbnail, rclone config, token, cookies), your user session and temporary tokens are never exported or imported. Both buttons work only in the bot's private chat.
 
 <a id="plugin-marketplace"></a>
 
@@ -2387,7 +2395,7 @@ The **Export** and **Import** buttons on the main `/usetting` page move your per
 
 - **Install** from a `.zip` upload, a GitHub repository, or a plugin index (the official one plus `PLUGIN_INDEXES`).
 - **Safe extraction:** archives with path traversal, absolute paths or links are refused, and archive size, unpacked size and file count are limited.
-- **Permissions:** sudo users can browse and install. Only the owner can enable, disable or remove plugins.
+- **Permissions:** sudo users can browse and install new plugins. Only the owner can enable, disable, update or remove plugins, or install the Python packages they need.
 - **Bundled:** `anilist` (anime and manga lookup) and `mydramalist` (Asian drama lookup). Existing single-file plugins still load.
 - `DISABLE_PLUGINS = True` unloads every plugin.
 

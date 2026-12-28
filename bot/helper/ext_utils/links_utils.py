@@ -54,7 +54,15 @@ def is_gdrive_link(url: str):
 
 
 def is_telegram_link(url: str):
-    return url.startswith(("https://t.me/", "tg://openmessage?user_id="))
+    return url.startswith(
+        (
+            "https://t.me/",
+            "https://telegram.me/",
+            "https://telegram.dog/",
+            "https://telegram.space/",
+            "tg://openmessage?user_id=",
+        )
+    )
 
 
 def is_mega_link(url: str):
@@ -268,7 +276,17 @@ async def get_magnet_from_url(url: str):
         "Accept": "*/*",
     }
     async with AsyncSession(timeout=30) as session:
-        resp = await session.get(url, headers=headers)
-        if resp.status_code != 200:
-            raise ValueError(f"Failed to fetch torrent URL (HTTP {resp.status_code})")
-        return get_magnet_from_torrent(resp.content)
+        resp = await session.get(url, headers=headers, stream=True)
+        try:
+            if resp.status_code != 200:
+                raise ValueError(
+                    f"Failed to fetch torrent URL (HTTP {resp.status_code})"
+                )
+            data = bytearray()
+            async for chunk in await resp.iter_content(65536):
+                data += chunk
+                if len(data) > 20 * 1024**2:
+                    raise ValueError("The URL is not a torrent file (over 20 MB)")
+        finally:
+            await resp.close()
+        return get_magnet_from_torrent(bytes(data))

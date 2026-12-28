@@ -1,8 +1,9 @@
 from contextlib import suppress
+from html import escape
+from re import sub as re_sub
 
 from pycountry import countries
 
-LIST_ITEMS = 4
 DEFAULT_TEMPLATE = """<b>Title:</b> {title}
 <b>Also Known As:</b> {aka}
 <b>Rating ⭐️:</b> <i>{rating}</i>
@@ -53,28 +54,31 @@ def _tag(name):
 
 def _flag(name):
     with suppress(AttributeError, KeyError, LookupError):
-        entry = countries.get(name=name)
-        if entry is not None:
-            return getattr(entry, "flag", "")
+        return getattr(countries.lookup(name), "flag", "")
     return ""
 
 
 def list_to_str(items, cast=False):
     if not items:
         return ""
-    items = items[:LIST_ITEMS]
     if cast:
         return ", ".join(
-            f'<a href="{item.get("link")}">{item.get("name")}</a>' for item in items
+            f'<a href="{item.get("link")}">{escape(str(item.get("name")))}</a>'
+            for item in items
         )
-    return ", ".join(str(item) for item in items)
+    return ", ".join(
+        escape(str(item.get("title") or item.get("name")))
+        if isinstance(item, dict)
+        else escape(str(item))
+        for item in items
+    )
 
 
 def list_to_hash(items, flags=False, emoji=False):
     if not items:
         return ""
     parts = []
-    for item in items[:LIST_ITEMS]:
+    for item in items:
         if not item:
             continue
         prefix = ""
@@ -90,17 +94,19 @@ def list_to_hash(items, flags=False, emoji=False):
     return ", ".join(parts)
 
 
-def drama_fields(payload, synopsis_limit=300):
+def drama_fields(payload, synopsis_limit=0):
     details = payload.get("details") or {}
     others = payload.get("others") or {}
     plot = payload.get("synopsis") or ""
-    if len(plot) > synopsis_limit:
+    if synopsis_limit and len(plot) > synopsis_limit:
         plot = f"{plot[:synopsis_limit]}..."
     poster = (payload.get("poster") or "").replace("c.jpg?v=1", "f.jpg?v=1").strip()
     return {
-        "title": payload.get("title") or "",
+        "title": escape(payload.get("title") or ""),
         "score": details.get("score") or "",
-        "aka": list_to_str(payload.get("also_known_as")),
+        "aka": list_to_str(
+            others.get("also_known_as") or payload.get("also_known_as")
+        ),
         "episodes": details.get("episodes") or "",
         "type": details.get("type") or "",
         "cast": list_to_str(payload.get("casts"), cast=True),
@@ -119,8 +125,8 @@ def drama_fields(payload, synopsis_limit=300):
         "genres": list_to_hash(others.get("genres"), emoji=True),
         "tags": list_to_str(others.get("tags")),
         "poster": poster,
-        "synopsis": plot,
-        "rating": f"{payload.get('rating')} / 10",
+        "synopsis": escape(plot),
+        "rating": f"{payload['rating']} / 10" if payload.get("rating") else "N/A",
         "content_rating": details.get("content_rating") or "",
         "url": payload.get("link") or "",
     }

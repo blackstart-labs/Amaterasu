@@ -190,9 +190,19 @@ async def publish_go_metadata(
             }},
             upsert=True,
         ), timeout=2)
+        # Go caches the record, and with it an older expiry of a re-made link.
+        await _evict_go_metadata(f"{int(chat_id)}:{int(message_id)}")
     except (RuntimeError, PyMongoError, OSError, ValueError, StructError):
         # Python FileToLink can still serve an authorized link when Mongo is unavailable.
         return
+
+
+async def _evict_go_metadata(key):
+    if not getenv("AMATERASU_GO_SOCKET"):
+        return
+    with suppress(HTTPError, OSError, ValueError):
+        async with go_client() as sidecar:
+            await sidecar.post("/v1/stream/forget", json={"key": key}, timeout=2)
 
 
 async def forget_go_metadata(chat_id, message_id):
@@ -204,11 +214,7 @@ async def forget_go_metadata(chat_id, message_id):
     key = f"{int(chat_id)}:{int(message_id)}"
     with suppress(RuntimeError, PyMongoError, OSError):
         await database.filetolink_collection("streams").delete_one({"_id": key})
-    if not getenv("AMATERASU_GO_SOCKET"):
-        return
-    with suppress(HTTPError, OSError, ValueError):
-        async with go_client() as sidecar:
-            await sidecar.post("/v1/stream/forget", json={"key": key}, timeout=2)
+    await _evict_go_metadata(key)
 
 
 async def stream_range(client, file_id, size, start, end):

@@ -1,17 +1,25 @@
 import ast
 import asyncio
 import logging
+import sys
 from hashlib import sha256
 from html import escape
 from math import ceil
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 ROOT = Path(__file__).parents[1]
 SETTINGS_SOURCE = ROOT / "bot" / "modules" / "bot_settings.py"
+
+
+@pytest.fixture(autouse=True)
+def go_bridge_stub(monkeypatch):
+    stub = ModuleType("bot.helper.ext_utils.go_bridge")
+    stub.register_go_tokens = AsyncMock()
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
 
 
 def load_category_namespace(include_buttons=False):
@@ -21,6 +29,10 @@ def load_category_namespace(include_buttons=False):
         "DEFAULT_DESP",
         "FILETOLINK_WEB_VARS",
         "HIDDEN_VARS",
+        "OWNER_ONLY_VARS",
+        "SUDO_FILES",
+        "_needs_owner",
+        "state",
         "PROTECTED_VARS",
         "RESTART_VARS",
         "_visible_config_variables",
@@ -50,7 +62,8 @@ def load_category_namespace(include_buttons=False):
             )
         )
     ]
-    namespace = {}
+    # The name lets the relative imports inside the functions resolve.
+    namespace = {"__name__": "bot.modules.bot_settings"}
     exec(
         compile(ast.Module(nodes, type_ignores=[]), str(SETTINGS_SOURCE), "exec"),
         namespace,

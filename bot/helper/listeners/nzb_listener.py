@@ -13,11 +13,14 @@ from ..ext_utils.status_utils import get_task_by_gid, get_raw_file_size
 from ..ext_utils.task_manager import stop_duplicate_check, limit_checker
 
 
-async def _remove_job(nzo_id, mid=None):
+async def _release_par2_lock(nzo_id):
     async with nzb_listener_lock:
-        if nzo_id in nzb_jobs and nzb_jobs[nzo_id].get("par2_lock"):
+        if nzo_id in nzb_jobs and nzb_jobs[nzo_id].pop("par2_lock", None):
             await sab_par2_lock.release()
-            del nzb_jobs[nzo_id]["par2_lock"]
+
+
+async def _remove_job(nzo_id, mid=None):
+    await _release_par2_lock(nzo_id)
     tasks = [sabnzbd_client.delete_history(nzo_id, delete_files=True)]
     if mid is not None:
         tasks.append(sabnzbd_client.delete_category(f"{mid}"))
@@ -52,6 +55,7 @@ async def _stop_duplicate(nzo_id):
     if task := await get_task_by_gid(nzo_id):
         await task.update()
         task.listener.name = task.name()
+        task.listener.size = get_raw_file_size(task.size())
         msg, button = await stop_duplicate_check(task.listener)
         if msg:
             await _on_download_error(msg, nzo_id, button)
@@ -70,6 +74,8 @@ async def _size_check(nzo_id):
 @new_task
 async def _on_download_complete(nzo_id):
     if task := await get_task_by_gid(nzo_id):
+        # SABnzbd has finished repair and unpack, so the next job may start.
+        await _release_par2_lock(nzo_id)
         await task.listener.on_download_complete()
         if intervals["stopAll"]:
             return

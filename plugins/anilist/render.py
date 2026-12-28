@@ -1,5 +1,6 @@
 from calendar import month_name
 from datetime import datetime
+from re import sub as re_sub
 
 from pycountry import countries
 
@@ -48,12 +49,15 @@ def _genres(names):
     )
 
 
-def _clip(text, limit):
+def clip(text, limit):
     text = text or ""
-    return f"{text[:limit]}...." if len(text) > limit else text
+    if not limit or len(text) <= limit:
+        return text
+    # Never leave half a tag behind.
+    return re_sub(r"<[^>]*$", "", text[:limit]) + "...."
 
 
-def anime_fields(media, description_limit=500):
+def anime_fields(media, description_limit=0):
     trailer = media.get("trailer") or {}
     if trailer.get("site") == "youtube" and trailer.get("id"):
         trailer = f"https://youtu.be/{trailer['id']}"
@@ -89,7 +93,7 @@ def anime_fields(media, description_limit=500):
         "postup": datetime.fromtimestamp(media["updatedAt"]).strftime("%d %B, %Y")
         if media.get("updatedAt")
         else "",
-        "description": _clip(media.get("description"), description_limit),
+        "description": clip(media.get("description"), description_limit),
         "popularity": media.get("popularity") or "",
         "trending": media.get("trending") or "",
         "favourites": media.get("favourites") or "",

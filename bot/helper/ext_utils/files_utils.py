@@ -15,7 +15,6 @@ from aiofiles.os import (
     symlink,
     makedirs as aiomakedirs,
     path as aiopath,
-    readlink as aioreadlink,
 )
 from magic import Magic
 
@@ -163,19 +162,19 @@ async def check_storage_threshold(size, threshold, io_task=False, alloc=False):
     return free >= (threshold + (size * (2 if io_task else 1) if not alloc else 0))
 
 
+def _path_size(opath):
+    if ospath.isfile(opath):
+        return ospath.getsize(opath)
+    return sum(
+        ospath.getsize(ospath.join(root, name))
+        for root, _, files in walk(opath)
+        for name in files
+    )
+
+
 async def get_path_size(opath):
-    total_size = 0
-    if await aiopath.isfile(opath):
-        if await aiopath.islink(opath):
-            opath = await aioreadlink(opath)
-        return await aiopath.getsize(opath)
-    for root, _, files in await sync_to_async(walk, opath):
-        for f in files:
-            abs_path = ospath.join(root, f)
-            if await aiopath.islink(abs_path):
-                abs_path = await aioreadlink(abs_path)
-            total_size += await aiopath.getsize(abs_path)
-    return total_size
+    # One thread job for the whole tree: a job per file is slow on big folders.
+    return await sync_to_async(_path_size, opath)
 
 
 async def count_files_and_folders(opath):
@@ -400,14 +399,14 @@ class SevenZ:
         self._percentage = "0%"
 
     async def extract(self, f_path, t_path, pswd):
-        cmd = ["7z", "x"]
-        if pswd:
-            cmd.append(f"-p{pswd}")
+        # An empty -p makes 7z fail on an encrypted archive instead of asking for
+        # the password on a terminal nobody answers.
+        cmd = ["7z", "x", f"-p{pswd}"]
         cmd.extend(
             [
                 f_path,
                 f"-o{t_path}",
-                "-aot",
+                "-aou",
                 "-xr!@PaxHeader",
                 "-bsp1",
                 "-bse1",

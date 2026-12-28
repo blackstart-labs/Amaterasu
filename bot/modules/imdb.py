@@ -49,7 +49,7 @@ IMDB_GENRE_EMOJI = {
     "War": "⚔",
     "Western": "🪩",
 }
-LIST_ITEMS = 4
+AKA_ITEMS = 4
 
 
 async def imdb_search(_, message):
@@ -145,8 +145,6 @@ def get_poster(query, bulk=False, id=False, file=None):
             break
 
     plot_full = plot or ""
-    if plot and len(plot) > 300:
-        plot = f"{plot[:300]}..."
 
     trailer_list = getattr(movie, "trailers", None)
     trailer = trailer_list[-1] if trailer_list else None
@@ -182,12 +180,12 @@ def get_poster(query, bulk=False, id=False, file=None):
         akas = get_akas(f"tt{movie.imdb_id}")
         seen_aka = set()
         aka_list = []
-        for a in akas["akas"][:LIST_ITEMS * 2]:
+        for a in akas["akas"][:AKA_ITEMS * 2]:
             title = a.title
             if title.lower() not in seen_aka:
                 seen_aka.add(title.lower())
                 aka_list.append(title)
-            if len(aka_list) >= LIST_ITEMS:
+            if len(aka_list) >= AKA_ITEMS:
                 break
         aka_text = list_to_str(aka_list) or "N/A"
     except Exception:
@@ -293,8 +291,8 @@ def get_poster(query, bulk=False, id=False, file=None):
         "metascore": str(getattr(movie, "metacritic_rating", "") or ""),
         "end_year": _end_year_str,
         "certificate": _certificate,
-        "keywords": " : ".join(_keywords_list[:10]) or "",
-        "creators": list_to_str([i.name for i in _creators_list[:3]]) or "N/A",
+        "keywords": " : ".join(_keywords_list) or "",
+        "creators": list_to_str([i.name for i in _creators_list]) or "N/A",
         "budget": getattr(movie, "production_budget", "") or "",
         "box_opening": _box_office.get("opening_weekend", "") or "",
         "box_domestic": _box_office.get("domestic", "") or "",
@@ -306,7 +304,7 @@ def get_poster(query, bulk=False, id=False, file=None):
 def list_to_plain(k):
     if not k:
         return ""
-    return ", ".join(str(item) for item in k[:10])
+    return ", ".join(str(item) for item in k)
 
 
 def list_to_str(k):
@@ -314,9 +312,6 @@ def list_to_str(k):
         return ""
     elif len(k) == 1:
         return str(k[0])
-    elif LIST_ITEMS:
-        k = k[: int(LIST_ITEMS)]
-        return " ".join(f"{elem}," for elem in k)[:-1] + " ..."
     else:
         return " ".join(f"{elem}," for elem in k)[:-1]
 
@@ -339,8 +334,7 @@ def list_to_hash(k, flagg=False, emoji=False):
             return str(f"{conflag} #" + k[0].replace(" ", "_").replace("-", "_"))
         except AttributeError:
             return str("#" + k[0].replace(" ", "_").replace("-", "_"))
-    elif LIST_ITEMS:
-        k = k[: int(LIST_ITEMS)]
+    else:
         for elem in k:
             ele = elem.replace(" ", "_").replace("-", "_")
             if flagg:
@@ -351,14 +345,6 @@ def list_to_hash(k, flagg=False, emoji=False):
                 listing += f"{IMDB_GENRE_EMOJI.get(elem, '')} "
             listing += f"#{ele}, "
         return f"{listing[:-2]}"
-    else:
-        for elem in k:
-            ele = elem.replace(" ", "_").replace("-", "_")
-            if flagg:
-                conflag = (conn.get(name=elem)).flag
-                listing += f"{conflag} "
-            listing += f"#{ele}, "
-        return listing[:-2]
 
 
 async def imdb_callback(_, query):
@@ -464,7 +450,7 @@ async def imdb_callback(_, query):
         prod_html = ""
         if production_companies:
             prod_items = "".join(
-                f"<li>{p}</li>" for p in production_companies[:6]
+                f"<li>{p}</li>" for p in production_companies
             )
             prod_html = f"""
 <details>
@@ -543,7 +529,7 @@ async def imdb_callback(_, query):
         if keywords:
             kw_items = "".join(
                 f"<li><code>{kw.strip()}</code></li>"
-                for kw in keywords.split(" : ")[:10]
+                for kw in keywords.split(" : ")
                 if kw.strip()
             )
             keywords_html = f"""

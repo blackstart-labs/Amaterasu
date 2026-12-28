@@ -46,6 +46,20 @@ class SessionCrypt:
         return int(record["n"]), int(record["r"]), int(record["p"])
 
     @classmethod
+    def _checked(cls, record):
+        try:
+            params, salt = cls.params_of(record), cls.salt_of(record)
+        except (KeyError, TypeError, ValueError):
+            raise BadPassphrase("Wrong passphrase or corrupted record") from None
+        # An imported file picks its own cost; a huge one would pin the CPU.
+        if any(
+            not 0 < got <= most
+            for got, most in zip(params, (cls.N, cls.R, cls.P), strict=True)
+        ):
+            raise SessionCryptError("Unsupported encryption parameters")
+        return params, salt
+
+    @classmethod
     def needs_reseal(cls, record):
         return cls.params_of(record) != (cls.N, cls.R, cls.P)
 
@@ -72,8 +86,11 @@ class SessionCrypt:
 
     @classmethod
     async def derive_for(cls, passphrase, record):
-        n, r, p = cls.params_of(record)
-        return await cls.derive_async(passphrase, cls.salt_of(record), n, r, p)
+        (n, r, p), salt = cls._checked(record)
+        try:
+            return await cls.derive_async(passphrase, salt, n, r, p)
+        except ValueError:
+            raise SessionCryptError("Unsupported encryption parameters") from None
 
     @classmethod
     def seal_with(cls, key, scope, plaintext, salt):

@@ -6,7 +6,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from pytz import timezone, utc
 
-from .. import LOGGER, bot_loop
+from .. import LOGGER, bot_loop, task_dict
 from .config_manager import Config
 
 AUTO_RESTART_JOB_ID = "daily_auto_restart"
@@ -31,6 +31,12 @@ def _owner_timezone():
 async def _run_scheduled_restart():
     from ..modules.restart import scheduled_restart
 
+    if task_dict:
+        LOGGER.info("Daily auto restart is waiting for running tasks to finish")
+    while task_dict and Config.AUTO_RESTART and not _shutdown_requested:
+        await sleep(60)
+    if _shutdown_requested or not Config.AUTO_RESTART:
+        return
     await scheduled_restart()
 
 
@@ -38,6 +44,10 @@ def schedule_auto_restart():
     """Schedule one restart every day at 06:00 in the configured timezone."""
     if _shutdown_requested:
         LOGGER.warning("Ignoring daily auto-restart scheduling during shutdown")
+        return
+    if not Config.AUTO_RESTART:
+        if auto_restart_scheduler.get_job(AUTO_RESTART_JOB_ID):
+            auto_restart_scheduler.remove_job(AUTO_RESTART_JOB_ID)
         return
 
     owner_tz = _owner_timezone()

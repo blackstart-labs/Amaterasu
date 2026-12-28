@@ -4,7 +4,6 @@ aioterabox==0.3.0
 aiohttp
 aioshutil
 anytree
-apscheduler
 aioaria2
 aioqbt
 imdbio
@@ -51,9 +50,8 @@ python-multipart>=0.0.37,<1
 uvicorn==0.58.0
 motor==3.7.1
 pymongo==4.20.3
-aioaria2
-aioqbt
 apscheduler==3.11.4
 rapidfuzz==4.0.1
+requests
 httpx[http2]==0.29.0
 # Test-only tools live in requirements-dev.txt so they stay out of the image.

@@ -100,9 +100,9 @@ class SmartLock:
 
     def __init__(self, pause_targets=None, max_slots=None):
         self._lock = Lock()
-        self._semaphore = Semaphore(1)
         self._pause_targets = pause_targets or []
         self._fixed_max = max_slots
+        self._semaphore = Semaphore(self._get_max_slots())
         self._active = 0
         self._throttled = False
 

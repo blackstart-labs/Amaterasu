@@ -2,8 +2,6 @@ from collections import OrderedDict
 from time import time
 from urllib.parse import quote
 
-from pyrogram.errors import MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty
-
 from bot import LOGGER
 from bot.core.plugin_manager import PluginBase, get_plugin_manager
 from bot.helper.ext_utils.bot_utils import new_task
@@ -17,7 +15,7 @@ from bot.helper.telegram_helper.message_utils import (
 
 from .render import DEFAULT_TEMPLATE, drama_fields, fill
 
-API = "https://kuryana.vercel.app"
+API = "https://kuryana.tbdh.app"
 TIMEOUT = 20
 CACHE_TTL = 300
 CACHE_MAX = 32
@@ -89,7 +87,7 @@ async def search_dramas(title):
     hit = _cached(key)
     if hit is not None:
         return hit
-    payload = await _get(f"/search/q/{quote(title)}")
+    payload = await _get(f"/search/q/{quote(title, safe='')}")
     if not payload:
         return None
     results = (payload.get("results") or {}).get("dramas") or []
@@ -113,7 +111,7 @@ def _settings():
 
 @new_task
 async def mydramalist_command(_, message):
-    parts = message.text.split(" ", 1)
+    parts = message.text.split(maxsplit=1)
     if len(parts) == 1:
         return await send_message(
             message,
@@ -129,10 +127,12 @@ async def mydramalist_command(_, message):
     user_id = message.from_user.id
     buttons = ButtonMaker()
     for drama in dramas[: _settings().get("results", 8)]:
-        buttons.data_button(
-            f"{drama.get('title')} ({drama.get('year')})",
-            f"mdl {user_id} drama {drama.get('slug')}",
-        )
+        label = str(drama.get("title") or "Untitled")
+        if drama.get("year"):
+            label += f" ({drama['year']})"
+        # The number alone finds the drama; a full slug can pass 64 bytes.
+        ident = str(drama.get("slug") or "").split("-", 1)[0]
+        buttons.data_button(label, f"mdl {user_id} drama {ident}")
     buttons.data_button("Close", f"mdl {user_id} close", position="footer")
     await edit_message(
         status, "<b><i>Dramas found on MyDramaList</i></b>", buttons.build_menu(1)
@@ -156,8 +156,9 @@ async def mydramalist_callback(_, query):
     if not payload:
         return await edit_message(message, "<i>MyDramaList did not answer.</i>")
 
-    fields = drama_fields(payload, _settings().get("synopsis_limit", 300))
+    limit = _settings().get("synopsis_limit", 0)
     template = _settings().get("template") or DEFAULT_TEMPLATE
+    fields = drama_fields(payload, limit)
     caption = fill(template, fields)
 
     buttons = ButtonMaker()
@@ -169,7 +170,8 @@ async def mydramalist_callback(_, query):
             await target.reply_photo(
                 poster, caption=caption, reply_markup=buttons.build_menu(1)
             )
-        except (MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty):
+        except Exception as err:
+            LOGGER.warning(f"mydramalist: poster not sent: {err}")
             await send_message(
                 target,
                 caption,

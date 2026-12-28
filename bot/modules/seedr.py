@@ -9,7 +9,7 @@ from pyrogram.enums import ButtonStyle
 
 from .. import LOGGER, user_data
 from ..core.config_manager import Config
-from ..core.seedr_client import SeedrClient
+from ..core.seedr_client import SeedrClient, seedr_creds
 from ..helper.ext_utils.bot_utils import new_task
 from ..helper.ext_utils.links_utils import (
     get_magnet_from_torrent,
@@ -29,10 +29,16 @@ from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.filters import CustomFilters
 from ..helper.telegram_helper.message_utils import (
+    answer_alert,
     delete_message,
     edit_message,
     send_message,
 )
+
+
+# Torrent ids whose /seedrlink was cancelled while its loop is still polling.
+_cancelled_links = set()
+_MENU_ITEMS = 40
 
 
 def _row(label, value, branch="├─"):
@@ -64,13 +70,6 @@ async def clear_seedr_account(email, password):
                 await client.delete("folder", f_id)
                 f_count += 1
     return t_count, f_count
-
-
-def seedr_creds(user_id):
-    user_dict = user_data.get(user_id, {})
-    email = user_dict.get("SEEDR_EMAIL") or Config.SEEDR_EMAIL
-    password = user_dict.get("SEEDR_PASSWORD") or Config.SEEDR_PASSWORD
-    return email, password
 
 
 async def seedr_guard(message, user_id):
@@ -120,7 +119,7 @@ async def seedr_link(client, message):
     seedrlink_cmd = _primary(BotCommands.SeedrLinkCommand)
 
     link = ""
-    args = message.text.split(maxsplit=1)
+    args = (message.text or message.caption or "").split(maxsplit=1)
     if len(args) > 1:
         link = args[1].strip()
     elif reply_to := message.reply_to_message:
@@ -164,6 +163,11 @@ async def seedr_link(client, message):
 
     try:
         await seedr_client.login()
+        # Listed before adding: a torrent cached by Seedr finishes at once.
+        known_folders = {
+            f.get("id")
+            for f in (await seedr_client.list_contents("0")).get("folders", [])
+        }
         LOGGER.info(f"SeedrLink: Adding magnet: {link[:60]}...")
         result = await seedr_client.add_torrent(link)
         torrent_id = result.get("torrent_id") or result.get("user_torrent_id")
@@ -172,22 +176,31 @@ async def seedr_link(client, message):
         if not torrent_id:
             raise ValueError("Failed to obtain Seedr torrent ID!")
 
-        known_folders = {
-            f.get("id")
-            for f in (await seedr_client.list_contents("0")).get("folders", [])
-        }
         folder_names = {title} if title else set()
         not_found_count = 0
         last_progress = ""
         last_prog_value = -1.0
         stall_count = 0
+        failed_polls = 0
 
         while True:
-            await sleep(3)
+            await sleep(5)
+            if str(torrent_id) in _cancelled_links:
+                return
             stall_count += 1
-            if stall_count >= 400:
+            if stall_count >= 240:
                 raise ValueError("Seedr cloud download stalled with no progress!")
-            res = await seedr_client.list_contents("0")
+            try:
+                res = await seedr_client.list_contents("0")
+                if res.get("error"):
+                    raise ValueError(f"Seedr API error: {res['error']}")
+                failed_polls = 0
+            except Exception as e:
+                failed_polls += 1
+                if failed_polls >= 5:
+                    raise
+                LOGGER.warning(f"Seedr status request failed: {e}")
+                continue
             torrent = next(
                 (
                     t
@@ -239,7 +252,7 @@ async def seedr_link(client, message):
                     if folder_contents.get("files") or folder_contents.get("folders"):
                         folder_id = folder["id"]
                         break
-            else:
+            if torrent is None:
                 not_found_count += 1
                 if not_found_count >= 36:
                     raise ValueError("Torrent not found on Seedr account!")
@@ -249,36 +262,43 @@ async def seedr_link(client, message):
             raise ValueError("No downloadable files found in Seedr folder!")
 
         page_title = title or contents[0]["filename"]
-        html_content = f"<h3>{escape(page_title)}</h3>"
-        html_content += f"<p><b>Task Size:</b> {get_readable_file_size(total_size)}<br>"
-        html_content += f"<b>Total Files:</b> {len(contents)}</p><ol>"
+        intro = f"<h3>{escape(page_title)}</h3>"
+        intro += f"<p><b>Task Size:</b> {get_readable_file_size(total_size)}<br>"
+        intro += f"<b>Total Files:</b> {len(contents)}</p><ol>"
+        # Telegraph rejects pages above 64 KB.
+        pages = [intro]
         for item in contents:
-            html_content += (
+            line = (
                 f"<li><a href='{escape(item['url'], quote=True)}'>"
                 f"{escape(item['filename'])}</a> "
                 f"(<code>{get_readable_file_size(item['size'])}</code>)</li>"
             )
-        html_content += "</ol>"
+            if len(pages[-1].encode()) + len(line.encode()) > 40000:
+                pages.append("<ol>")
+            pages[-1] += line
 
-        telegraph_url = ""
-        try:
-            page = await telegraph.create_page(
-                title=page_title[:64], content=html_content
-            )
-            if isinstance(page, dict) and page.get("path"):
-                telegraph_url = f"https://telegra.ph/{page['path']}"
-        except Exception as e:
-            LOGGER.error(f"SeedrLink telegraph page failed: {e}")
+        telegraph_urls = []
+        if len(contents) > 1:
+            try:
+                for page_content in pages:
+                    page = await telegraph.create_page(
+                        title=page_title[:256], content=f"{page_content}</ol>"
+                    )
+                    telegraph_urls.append(f"https://telegra.ph/{page['path']}")
+            except Exception as e:
+                LOGGER.error(f"SeedrLink telegraph page failed: {e}")
 
         buttons = ButtonMaker()
         if len(contents) == 1:
             buttons.url_button(
                 "💾 Direct Download", contents[0]["url"], style=ButtonStyle.PRIMARY
             )
-        elif telegraph_url:
-            buttons.url_button(
-                "🌐 View Telegraph Page", telegraph_url, style=ButtonStyle.PRIMARY
-            )
+        elif telegraph_urls:
+            for number, url in enumerate(telegraph_urls, 1):
+                suffix = f" {number}" if len(telegraph_urls) > 1 else ""
+                buttons.url_button(
+                    f"🌐 View Telegraph Page{suffix}", url, style=ButtonStyle.PRIMARY
+                )
         else:
             buttons.url_button("Download Link", contents[0]["url"])
         buttons.data_button(
@@ -302,6 +322,8 @@ async def seedr_link(client, message):
         await edit_message(msg, out_text, buttons.build_menu(2))
 
     except Exception as e:
+        if str(torrent_id) in _cancelled_links:
+            return
         LOGGER.error(f"SeedrLink error: {e}")
         if torrent_id:
             with suppress(Exception):
@@ -310,6 +332,8 @@ async def seedr_link(client, message):
         await edit_message(
             msg, _stopped_card(e, time() - message.date.timestamp(), tag)
         )
+    finally:
+        _cancelled_links.discard(str(torrent_id))
 
 
 @new_task
@@ -335,10 +359,11 @@ async def seedr_link_cb(client, query):
         sc = SeedrClient(email, password)
         try:
             await sc.login()
-            if folder_id and folder_id != "0":
-                await sc.delete("folder", folder_id)
-            if torrent_id and torrent_id != "0":
+            if action == "cancel":
                 await sc.delete("torrent", torrent_id)
+                _cancelled_links.add(torrent_id)
+            else:
+                await sc.delete("folder", folder_id)
             alert_msg = (
                 "Task Cancelled!" if action == "cancel" else "Deleted from Seedr Cloud!"
             )
@@ -348,7 +373,7 @@ async def seedr_link_cb(client, query):
                 await delete_message(query.message.reply_to_message)
         except Exception as e:
             LOGGER.error(f"SeedrLink {msg_action.lower()} failed: {e}")
-            await query.answer(f"Failed: {e}"[:180], show_alert=True)
+            await answer_alert(query, f"Failed: {e}")
 
 
 async def _get_seedr_clean_details(user_id, message_or_query):
@@ -412,26 +437,30 @@ async def get_seedr_clean_menu(user_id, message_or_query):
 
     if torrents:
         text += "<b>Torrents</b>\n"
-        for t in torrents:
+        for number, t in enumerate(torrents, start=1):
             t_id = t.get("id") or t.get("user_torrent_id")
             name = t.get("name") or t.get("title") or f"Torrent #{t_id}"
             size = get_readable_file_size(t.get("size", 0))
-            text += f"• <code>{escape(name)}</code> ({size})\n"
-            buttons.data_button(f"✕ {name[:20]}", f"seedrclean del_t {user_id} {t_id}")
+            text += f"{number}. <code>{escape(name)}</code> ({size})\n"
+            if number <= _MENU_ITEMS:
+                buttons.data_button(f"✕ {number}", f"seedrclean del_t {user_id} {t_id}")
             has_items = True
 
     if folders:
         if torrents:
             text += "\n"
         text += "<b>Folders</b>\n"
-        for f in folders:
+        for number, f in enumerate(folders, start=len(torrents) + 1):
             f_id = f.get("id")
             name = f.get("name") or f"Folder #{f_id}"
             size = get_readable_file_size(f.get("size", 0))
-            text += f"• <code>{escape(name)}</code> ({size})\n"
-            buttons.data_button(f"✕ {name[:20]}", f"seedrclean del_f {user_id} {f_id}")
+            text += f"{number}. <code>{escape(name)}</code> ({size})\n"
+            if number <= _MENU_ITEMS:
+                buttons.data_button(f"✕ {number}", f"seedrclean del_f {user_id} {f_id}")
             has_items = True
 
+    if len(torrents) + len(folders) > _MENU_ITEMS:
+        text += f"<i>Delete buttons cover the first {_MENU_ITEMS} items.</i>\n"
     if not has_items:
         text += "<i>Seedr cloud storage is currently empty!</i>"
     else:
@@ -490,7 +519,7 @@ async def seedr_clean_cb(client, query):
                 f"Removed {t_c} torrent(s) and {f_c} folder(s)!", show_alert=True
             )
         except Exception as e:
-            await query.answer(f"Error: {e}"[:180], show_alert=True)
+            await answer_alert(query, f"Error: {e}")
     elif action in ("del_t", "del_f"):
         item_id = data[3]
         item_type = "torrent" if action == "del_t" else "folder"
@@ -500,7 +529,7 @@ async def seedr_clean_cb(client, query):
             await sc.delete(item_type, item_id)
             await query.answer(f"Deleted {item_type} successfully!", show_alert=False)
         except Exception as e:
-            await query.answer(f"Failed to delete: {e}"[:180], show_alert=True)
+            await answer_alert(query, f"Failed to delete: {e}")
     else:
         await query.answer("Refreshing...", show_alert=False)
 

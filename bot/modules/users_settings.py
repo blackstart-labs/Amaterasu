@@ -31,6 +31,7 @@ from ..helper.ext_utils.bot_utils import (
     update_user_ldata,
 )
 from ..helper.ext_utils.db_handler import database
+from ..helper.ext_utils.exceptions import TgLinkException
 from ..helper.ext_utils.filter_utils import compile_pattern
 from ..helper.ext_utils.leech_font import LEECH_FONT_STYLES, normalize_leech_font
 from ..helper.ext_utils.media_utils import create_thumb, normalize_encode_profile
@@ -39,7 +40,13 @@ from ..helper.ext_utils.session_crypt import SessionCrypt, SessionCryptError
 from ..helper.ext_utils.session_vault import UserSession, vault
 from ..helper.ext_utils.settings_portal import PortalError, SettingsPortal
 from ..helper.ext_utils.status_utils import get_readable_file_size, get_readable_time
+from ..helper.ext_utils.task_guard import (
+    check_rclone_config,
+    check_user_setting,
+    is_sudo_user,
+)
 from ..helper.ext_utils.telegram_destinations import (
+    format_leech_dump_destination,
     format_named_leech_dumps,
     normalize_named_leech_dumps,
     parse_leech_dump_destination,
@@ -49,6 +56,7 @@ from ..helper.telegram_helper.bot_commands import BotCommands
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.compat import get_user_mention
 from ..helper.telegram_helper.message_utils import (
+    answer_alert,
     delete_message,
     edit_message,
     send_file,
@@ -1071,7 +1079,7 @@ async def get_user_settings(from_user, stype="main"):
                 did = v.get("drive_id", "")
                 ilink = v.get("index_link", "")
                 ilink_part = f" | {escape(ilink)}" if ilink else ""
-                lines.append(f"<code>├─ {escape(k)[:10]:<10}: {escape(did)}{ilink_part}</code>")
+                lines.append(f"<code>├─ {escape(k):<10}: {escape(did)}{ilink_part}</code>")
         if lines:
             lines[-1] = lines[-1].replace("├─", "└─")
         else:
@@ -1444,9 +1452,12 @@ async def get_user_settings(from_user, stype="main"):
 
         dests = user_dict.get("CLONE_DUMP_CHATS") or {}
         dests = _display_value(", ".join(dests) if dests else "None")
-        exts = user_dict.get("CLONE_EXCLUDED_EXTENSIONS") or []
+        exts = (
+            user_dict.get("CLONE_EXCLUDED_EXTENSIONS")
+            or Config.CLONE_EXCLUDED_EXTENSIONS.split()
+        )
         exts = _display_value(", ".join(exts) if exts else "None")
-        rules = user_dict.get("CLONE_FILTERS") or {}
+        rules = user_dict.get("CLONE_FILTERS") or Config.CLONE_FILTERS or {}
         rules = _display_value(", ".join(k for k, v in rules.items() if v) or "None")
         ctype = _display_value(
             user_dict.get("CLONE_CONTENT_TYPE") or Config.CLONE_CONTENT_TYPE
@@ -1556,17 +1567,18 @@ async def do_export(_, message, rfunc):
     try:
         blob, count = await SettingsPortal.export(user_id, phrase)
     except (PortalError, SessionCryptError) as err:
-        await send_message(message, str(err))
+        await send_message(user_id, str(err))
         await rfunc()
         return
     finally:
         phrase = None
     with BytesIO(blob) as out:
         out.name = f"amaterasu-settings-{user_id}.json"
-        await send_file(
-            message,
+        # The passphrase message is gone, so there is nothing to reply to.
+        await TgClient.bot.send_document(
+            user_id,
             out,
-            f"<b>{count} setting(s) exported.</b> Import needs the same "
+            caption=f"<b>{count} setting(s) exported.</b> Import needs the same "
             "passphrase, so keep it somewhere safe.",
         )
     await rfunc()
@@ -1575,19 +1587,19 @@ async def do_export(_, message, rfunc):
 @new_task
 async def do_import(_, message, rfunc):
     user_id = message.from_user.id
-    handler_dict[user_id] = False
     phrase = (message.caption or "").strip()
     doc = message.document
     if not phrase:
+        # Keep listening: the user is asked to send it again.
         await delete_message(message)
         await send_message(
-            message, "Send the file again with the passphrase as its caption."
+            user_id, "Send the file again with the passphrase as its caption."
         )
-        await rfunc()
         return
+    handler_dict[user_id] = False
     if doc.file_size > SettingsPortal.MAX_BYTES:
         await delete_message(message)
-        await send_message(message, "That file is too big to be a settings export.")
+        await send_message(user_id, "That file is too big to be a settings export.")
         await rfunc()
         return
     blob = await message.download(in_memory=True)
@@ -1595,7 +1607,7 @@ async def do_import(_, message, rfunc):
     try:
         taken, refused = await SettingsPortal.restore(user_id, blob.getvalue(), phrase)
     except (PortalError, SessionCryptError) as err:
-        await send_message(message, str(err))
+        await send_message(user_id, str(err))
         await rfunc()
         return
     finally:
@@ -1603,7 +1615,7 @@ async def do_import(_, message, rfunc):
     note = f"<b>Restored {taken} setting(s).</b>"
     if refused:
         note += f"\nIgnored: <code>{escape(', '.join(refused))}</code>"
-    await send_message(message, note)
+    await send_message(user_id, note)
     await rfunc()
 
 
@@ -1617,6 +1629,20 @@ async def add_file(_, message, ftype, rfunc):
         rpath = f"{getcwd()}/rclone/"
         await makedirs(rpath, exist_ok=True)
         des_dir = f"{rpath}{user_id}.conf"
+        if not is_sudo_user(user_id):
+            blob = await message.download(in_memory=True)
+            try:
+                check_rclone_config(blob.getvalue().decode())
+            except ValueError as error:
+                text = (
+                    "This file is not a text rclone.conf."
+                    if isinstance(error, UnicodeDecodeError)
+                    else str(error)
+                )
+                await send_message(message, text)
+                await delete_message(message)
+                await rfunc()
+                return
         await message.download(file_name=des_dir)
     elif ftype == "TOKEN_PICKLE":
         tpath = f"{getcwd()}/tokens/"
@@ -1650,6 +1676,8 @@ async def add_one(_, message, option, rfunc):
             value = literal_eval(value)
             if not isinstance(value, dict):
                 raise ValueError("Expected a dict")
+            if not is_sudo_user(user_id):
+                check_user_setting(option, value)
             if option == "DRIVE_CAT":
                 parsed = {}
                 for k, v in value.items():
@@ -1752,9 +1780,9 @@ async def set_option(_, message, option, rfunc):
             x = x.lstrip(".")
             value.append(x.strip().lower())
     elif option == "AUTO_LEECH_MAX_LINKS":
-        if isinstance(value, str) and value.isdigit():
+        if value.isdecimal() and len(value) < 5:
             value = int(value)
-        elif not isinstance(value, int):
+        else:
             await send_message(message, "Auto Leech Max Links must be a whole number.")
             return
     elif option == "AUTO_LEECH_EXT":
@@ -1781,8 +1809,13 @@ async def set_option(_, message, option, rfunc):
             value = literal_eval(value)
             if not isinstance(value, dict):
                 raise TypeError
-            for dest in value.values():
-                parse_leech_dump_destination(dest, user_id)
+            # Names must be strings: MongoDB refuses any other key type.
+            value = {
+                " ".join(str(name).split()): format_leech_dump_destination(
+                    parse_leech_dump_destination(dest, user_id)
+                )
+                for name, dest in value.items()
+            }
         except ValueError as err:
             await send_message(message, str(err))
             return
@@ -1799,10 +1832,12 @@ async def set_option(_, message, option, rfunc):
         except Exception:
             await send_message(message, "Must be a dict. Example: {'mn': '1080p'}")
             return
+        value = {str(key): str(pattern) for key, pattern in value.items()}
         bad = set(value) - {"mn", "xn", "mc", "xc"}
         if bad:
             await send_message(
-                message, f"Unknown keys: {', '.join(sorted(bad))}. Use mn, xn, mc, xc"
+                message,
+                f"Unknown keys: {escape(', '.join(sorted(bad)))}. Use mn, xn, mc, xc",
             )
             return
         for key, pattern in value.items():
@@ -1903,6 +1938,12 @@ async def set_option(_, message, option, rfunc):
                 return
         else:
             await send_message(message, "It must be dict!")
+            return
+    if not is_sudo_user(user_id):
+        try:
+            check_user_setting(option, value)
+        except ValueError as error:
+            await send_message(message, str(error))
             return
     update_user_ldata(user_id, option, value)
     await delete_message(message)
@@ -2186,8 +2227,23 @@ async def set_user_session(client, query):
         return
     record, key = await SessionCrypt.seal(phrase, user_id, session)
     session = phrase = None
+    # Also stops a client that still runs on the previous session.
+    await UserSession.forget(user_id)
+    previous = UserSession.record(user_id)
     update_user_ldata(user_id, "USER_SESSION", record)
     vault.put(user_id, key, SessionCrypt.salt_of(record))
+    try:
+        async with UserSession.borrow(user_id):
+            pass
+    except TgLinkException as err:
+        await UserSession.forget(user_id)
+        if previous:
+            update_user_ldata(user_id, "USER_SESSION", previous)
+        else:
+            user_data[user_id].pop("USER_SESSION", None)
+        await send_message(user_id, f"Session not saved. {escape(str(err))}")
+        await update_user_settings(query, "advanced")
+        return
     await database.update_user_data(user_id)
     await send_message(user_id, "Session sealed and unlocked.")
     await update_user_settings(query, "advanced")
@@ -2219,6 +2275,11 @@ async def edit_user_settings(client, query):
     user_dict = user_data.get(user_id, {})
     if user_id != int(data[1]):
         return await query.answer("Not Yours!", show_alert=True)
+    # Callback data comes from the client, so "tog SUDO t" can be forged.
+    elif len(data) > 3 and data[3] in (
+        SettingsPortal.PRIVILEGED | SettingsPortal.TRANSIENT
+    ):
+        return await query.answer("Not allowed!", show_alert=True)
     elif data[2] == "setevent":
         await query.answer()
     elif data[2] in [
@@ -2279,7 +2340,7 @@ async def edit_user_settings(client, query):
                     f"Removed {t_c} torrent(s) and {f_c} folder(s)!", show_alert=True
                 )
             except Exception as e:
-                await query.answer(f"Error: {e}"[:180], show_alert=True)
+                await answer_alert(query, f"Error: {e}")
         else:
             await query.answer("Seedr credentials missing!", show_alert=True)
         await update_user_settings(query, "seedr")
@@ -2400,6 +2461,12 @@ async def edit_user_settings(client, query):
         await query.answer()
         await set_user_session(client, query)
     elif data[2] in ["export", "import"]:
+        if query.message.chat.type != ChatType.PRIVATE:
+            await query.answer(
+                "Open the bot in private chat to export or import settings.",
+                show_alert=True,
+            )
+            return
         await query.answer()
         buttons = ButtonMaker()
         buttons.data_button("↩ BACK", f"userset {user_id} back", "footer")
@@ -2560,7 +2627,7 @@ async def edit_user_settings(client, query):
             await query.answer("Reset Done!", show_alert=True)
             user_dict = user_data.get(user_id, {})
             for k in list(user_dict.keys()):
-                if k not in ("SUDO", "AUTH", "VERIFY_TOKEN", "VERIFY_TIME"):
+                if k not in ("SUDO", "AUTH", "BLACKLIST", "VERIFY_TOKEN", "VERIFY_TIME"):
                     del user_dict[k]
             await UserSession.forget(user_id)
             for fpath in [

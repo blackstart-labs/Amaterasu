@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from importlib import import_module
 from json import dumps as json_dumps, loads as json_loads
-from logging import INFO, WARNING, FileHandler, StreamHandler, basicConfig, getLogger
+from logging import WARNING, getLogger
 from os import environ
 from pathlib import Path
 from re import compile as re_compile
@@ -77,26 +77,11 @@ getLogger("aiohttp").setLevel(WARNING)
 getLogger("uvicorn").setLevel(WARNING)
 getLogger("uvicorn.access").setLevel(WARNING)
 
-basicConfig(
-    format="[%(asctime)s] [%(levelname)s] - %(message)s",
-    datefmt="%d-%b-%y %I:%M:%S %p",
-    handlers=[FileHandler("log.txt"), StreamHandler()],
-    level=INFO,
-)
-
 LOGGER = getLogger(__name__)
 
 _SAFE_PATH = re_compile(r"^[A-Za-z0-9_./-]+$")
 _SAFE_GID = re_compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAFE_PIN = re_compile(r"^\d{4}$")
 _SAFE_PROFILE_ID = re_compile(r"^[A-Za-z0-9_-]{1,64}$")
-# PIN salt loaded from per-deployment secrets module (env var or .amaterasu_secrets).
-# Backward-compat: if neither is set, falls back to legacy constant.
-try:
-    from bot.helper.ext_utils.secrets import PIN_SALT as _PIN_SALT
-except Exception:  # pragma: no cover — import-time fallback
-    _PIN_SALT = b"wzmlx_v3_pin_salt"
-_PIN_LEN = 4
 _PIN_RATE_LIMIT = 5
 _PIN_RATE_WINDOW = 60
 _pin_attempts: dict = {}
@@ -133,20 +118,6 @@ def _service_pwd(service):
     return derive_service_password(_BOT_ID, service)
 
 
-def _derive_pin(gid):
-    from hashlib import sha256
-    from hmac import new as hmac_new
-    sig = hmac_new(
-        _PIN_SALT,
-        f"{gid}|{_BOT_ID}".encode("utf-8"),
-        sha256,
-    ).hexdigest()
-    digits = "".join(c for c in sig if c.isdigit())[:_PIN_LEN]
-    if len(digits) < _PIN_LEN:
-        digits = (digits + sig).ljust(_PIN_LEN, "0")[:_PIN_LEN]
-    return digits
-
-
 def _pin_rate_limited(gid):
     from time import time
     now = time()
@@ -171,21 +142,6 @@ def _pin_rate_limited(gid):
 def _record_pin_attempt(gid):
     from time import time
     _pin_attempts.setdefault(gid, []).append(time())
-
-
-def _verify_pin(gid, pin):
-    from hashlib import sha256
-    from hmac import new as hmac_new
-    if not gid or not pin:
-        return False
-    if not _SAFE_PIN.match(pin):
-        return False
-    expected = _derive_pin(gid)
-    if not expected:
-        return False
-    return hmac_new(_PIN_SALT, expected.encode(), sha256).hexdigest() == hmac_new(
-        _PIN_SALT, pin.encode(), sha256
-    ).hexdigest()
 
 
 aria2 = None
@@ -242,7 +198,12 @@ async def lifespan(app: FastAPI):
         await TgClient.bot.start()
         await TgClient.start_stream_clients()
             
-    aria2 = Aria2HttpClient("http://localhost:6800/jsonrpc")
+    from bot.core.torrent_manager import aria2_secret
+
+    aria2 = Aria2HttpClient(
+        environ.get("ARIA2_RPC_URL", "http://localhost:6800/jsonrpc"),
+        token=aria2_secret(),
+    )
     if Config.DISABLE_TORRENTS:
         qbittorrent = None
         LOGGER.info("Torrents are disabled. Skipping web qBittorrent client.")
@@ -320,13 +281,6 @@ except Exception:  # pragma: no cover - version is cosmetic in the shell
     templates.env.globals["app_version"] = ""
 STREAM_TOKEN_LENGTH = 24
 
-
-basicConfig(
-    format="[%(asctime)s] [%(levelname)s] - %(message)s",  #  [%(filename)s:%(lineno)d]
-    datefmt="%d-%b-%y %I:%M:%S %p",
-    handlers=[FileHandler("log.txt"), StreamHandler()],
-    level=INFO,
-)
 
 LOGGER = getLogger(__name__)
 
@@ -2390,11 +2344,18 @@ async def login_submit(request: Request):
     if not _login_pass_configured():
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url="/", status_code=302)
+    rate_key = f"login:{request.client.host if request.client else ''}"
+    if _pin_rate_limited(rate_key):
+        return _login_response(
+            request,
+            f"Too many attempts. Try again in {_PIN_RATE_WINDOW}s.",
+            status_code=429,
+        )
     form = await request.form()
     password = form.get("password", "")
     config = _get_config()
     from hmac import compare_digest
-    if compare_digest(str(password), str(config.LOGIN_PASS)):
+    if compare_digest(str(password).encode(), str(config.LOGIN_PASS).encode()):
         response = JSONResponse({"status": "ok"})
         response.set_cookie(
             key="amaterasu_session",
@@ -2409,6 +2370,7 @@ async def login_submit(request: Request):
         return RedirectResponse(url="/", status_code=302, headers={
             "set-cookie": response.headers.get("set-cookie", "")
         })
+    _record_pin_attempt(rate_key)
     return _login_response(request, "Incorrect password.", status_code=401)
 
 
@@ -2600,10 +2562,10 @@ def _register_web_caches() -> None:
     mem_guard.monitor.start()
 
 
-async def _link_record(token: str):
+async def _link_record(token: str, fresh: bool = False):
     """FileToLink link record (ttl, cover art, deleted), cached briefly."""
     now = monotonic()
-    hit = _link_record_cache.get(token)
+    hit = None if fresh else _link_record_cache.get(token)
     if hit and now - hit[0] < _LINK_RECORD_TTL:
         return hit[1]
     from bot.helper.ext_utils.db_handler import database
@@ -2615,7 +2577,7 @@ async def _link_record(token: str):
     return record
 
 
-async def _require_live_link(chat_id, message_id: int):
+async def _require_live_link(chat_id, message_id: int, fresh: bool = False):
     """Expired or deleted /stream extras links answer 410 on every route."""
     from bot.helper.ext_utils.stream_links import gone_detail, link_gone
 
@@ -2623,11 +2585,20 @@ async def _require_live_link(chat_id, message_id: int):
         token = make_route_token(_web_secret(), "stream", int(chat_id), int(message_id))
     except (TypeError, ValueError):
         return None
-    record = await _link_record(token)
+    record = await _link_record(token, fresh)
     reason = link_gone(record)
     if reason:
         raise HTTPException(status_code=410, detail=gone_detail(reason))
     return record
+
+
+def _day_cache_control(record) -> str:
+    """One day in the browser, but never past the end of a -ttl link."""
+    exp = (record or {}).get("exp")
+    left = max(0, int(exp - wall_time())) if exp else 86400
+    return f"private, max-age={min(86400, left)}"
+
+
 _TRACK_PROBE_LIMITS = (6 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024)
 _TRACK_PROBE_INCOMPLETE_ERRORS = ("file ended prematurely", "end of file")
 _TRACK_CACHE_LIMIT = 128
@@ -3173,13 +3144,31 @@ async def get_message(client, chat_id: int, message_id: int) -> any:
     return message
 
 
+_message_cache = {}
+_MESSAGE_CACHE_TTL = 300
+
+
+async def _cached_message(client_id, client, chat_id, message_id):
+    """Every seek is a new request; reuse the message instead of asking Telegram."""
+    key = (client_id, chat_id, message_id)
+    now = monotonic()
+    hit = _message_cache.get(key)
+    if hit and now - hit[0] < _MESSAGE_CACHE_TTL:
+        return hit[1]
+    message = await get_message(client, chat_id, message_id)
+    if len(_message_cache) >= 512:
+        _message_cache.clear()
+    _message_cache[key] = (now, message)
+    return message
+
+
 async def get_message_with_stream_client(chat_id: int, message_id: int) -> tuple[int, any, any]:
     last_error = None
     for client_id, client in _stream_client_choices():
         _acquire_stream_client(client_id)
         acquired = True
         try:
-            message = await get_message(client, chat_id, message_id)
+            message = await _cached_message(client_id, client, chat_id, message_id)
             acquired = False  # ownership of the slot passes to the caller
             return client_id, client, message
         except HTTPException as e:
@@ -3973,9 +3962,11 @@ async def media_poster(token: str, request: Request):
         return RedirectResponse(cover["url"], status_code=302)
     if cover.get("chat_id") and cover.get("message_id"):
         chat_id, message_id = int(cover["chat_id"]), int(cover["message_id"])
-    cached = _poster_cache.get(token)
+    # Keyed by the source message: a re-made link can change its cover (-t).
+    cache_key = (token, chat_id, message_id)
+    cached = _poster_cache.get(cache_key)
     if cached is not None:
-        _poster_cache.move_to_end(token)
+        _poster_cache.move_to_end(cache_key)
     else:
         client_id, client, message = await get_message_with_stream_client(
             chat_id,
@@ -4019,7 +4010,7 @@ async def media_poster(token: str, request: Request):
                 raise HTTPException(status_code=404, detail="Poster is unavailable")
             _bounded_bytes_cache_put(
                 _poster_cache,
-                token,
+                cache_key,
                 cached,
                 _POSTER_CACHE_LIMIT,
                 _POSTER_CACHE_MAX_BYTES,
@@ -4029,7 +4020,7 @@ async def media_poster(token: str, request: Request):
 
     etag = f'"poster-{sha256(cached).hexdigest()[:24]}"'
     headers = {
-        "Cache-Control": "private, max-age=86400",
+        "Cache-Control": _day_cache_control(record),
         "ETag": etag,
         **CORS_HEADERS,
     }
@@ -4041,7 +4032,7 @@ async def media_poster(token: str, request: Request):
 @app.get("/subtitle/{token}.vtt")
 async def companion_subtitle(token: str):
     chat_id, message_id = _decode_stream_route_token(token)
-    await _require_live_link(chat_id, message_id)
+    record = await _require_live_link(chat_id, message_id)
     cache_key = ("companion", token)
     cached = _subtitle_cache.get(cache_key)
     if cached is not None:
@@ -4049,7 +4040,7 @@ async def companion_subtitle(token: str):
         return Response(
             cached,
             media_type="text/vtt; charset=utf-8",
-            headers={"Cache-Control": "private, max-age=86400", **CORS_HEADERS},
+            headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
         )
 
     client_id, client, message = await get_message_with_stream_client(
@@ -4076,7 +4067,7 @@ async def companion_subtitle(token: str):
         return Response(
             cached,
             media_type="text/vtt; charset=utf-8",
-            headers={"Cache-Control": "private, max-age=86400", **CORS_HEADERS},
+            headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
         )
     finally:
         _release_stream_load(client_id)
@@ -4087,7 +4078,7 @@ async def embedded_subtitle(token: str, track_index: int):
     if track_index < 0 or track_index > 31:
         raise HTTPException(status_code=404, detail="Subtitle track does not exist")
     chat_id, message_id = _decode_stream_route_token(token)
-    await _require_live_link(chat_id, message_id)
+    record = await _require_live_link(chat_id, message_id)
     cache_key = (str(chat_id), int(message_id), int(track_index))
     cached = _subtitle_cache.get(cache_key)
     if cached is not None:
@@ -4095,7 +4086,7 @@ async def embedded_subtitle(token: str, track_index: int):
         return Response(
             cached,
             media_type="text/vtt; charset=utf-8",
-            headers={"Cache-Control": "private, max-age=86400", **CORS_HEADERS},
+            headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
         )
 
     client_id, client, message = await get_message_with_stream_client(
@@ -4211,7 +4202,7 @@ async def embedded_subtitle(token: str, track_index: int):
     return _FileToLinkStreamingResponse(
         subtitle_generator(),
         media_type="text/vtt; charset=utf-8",
-        headers={"Cache-Control": "private, max-age=86400", **CORS_HEADERS},
+        headers={"Cache-Control": _day_cache_control(record), **CORS_HEADERS},
     )
 
 
@@ -4247,7 +4238,7 @@ async def filetolink_playlist(token: str, request: Request):
             }
         )
     if not items:
-        raise HTTPException(status_code=404, detail="Playlist is empty")
+        raise HTTPException(status_code=410, detail=gone_detail("deleted"))
     return templates.TemplateResponse(
         request,
         "playlist.html",
@@ -4471,7 +4462,9 @@ async def stream_media(chat_id: str, message_id: int, request: Request, filename
     from bot.core.tg_client import TgClient
 
     _require_stream_token_precheck(request, chat_id, message_id, filename)
-    link_record = await _require_live_link(chat_id, message_id)
+    go_fallback = request.headers.get("X-Amaterasu-Go-Fallback") == "1"
+    # Uncached here: metadata published for a just deleted link would let Go serve it.
+    link_record = await _require_live_link(chat_id, message_id, fresh=go_fallback)
     client_id, client, message = await get_message_with_stream_client(chat_id, message_id)
 
     try:
@@ -4500,7 +4493,7 @@ async def stream_media(chat_id: str, message_id: int, request: Request, filename
         if not filename:
             filename = _resolve_filename(message, media, message_id)
         mime_type = _normalize_mime_type(filename, mime_type)
-        if request.headers.get("X-Amaterasu-Go-Fallback") == "1":
+        if go_fallback:
             from bot.helper.ext_utils.go_bridge import publish_go_metadata
 
             await publish_go_metadata(

@@ -48,7 +48,11 @@ function defineMergedVideo() {
     emit(type) { this.dispatchEvent(new Event(type)); }
 
     bind(media) {
-      RELAY.forEach((type) => media.addEventListener(type, () => { if (media === this.live) this.emit(type); }));
+      RELAY.forEach((type) => media.addEventListener(type, () => {
+        // A part running out pauses its element, but the merged video plays on.
+        if (type === "pause" && media.ended && (this.loop || this.index + 1 < this.parts.length)) return;
+        if (media === this.live) this.emit(type);
+      }));
       media.addEventListener("volumechange", () => { if (media === this.live) this.emit("volumechange"); });
       media.addEventListener("progress", () => { if (media === this.live) this.emit("progress"); });
       media.addEventListener("seeked", () => { if (media === this.live) this.emit("seeked"); });
@@ -64,7 +68,7 @@ function defineMergedVideo() {
       media.addEventListener("error", () => {
         if (media !== this.live) { media.dataset.part = ""; return; }
         // A dead part is skipped so one bad copy does not stop the whole video.
-        if (this.index + 1 < this.parts.length) this.advance();
+        if (this.index + 1 < this.parts.length) this.advance(!media.paused);
         else this.emit("error");
       });
     }
@@ -77,8 +81,8 @@ function defineMergedVideo() {
         media.dataset.part = String(index);
         media.src = part.src;
       }
-      if (media.readyState >= 1) media.currentTime = at;
-      else media.addEventListener("loadedmetadata", () => { media.currentTime = at; }, { once: true });
+      media.currentTime = at;
+      if (media.readyState < 1) media.addEventListener("loadedmetadata", () => { media.currentTime = at; }, { once: true });
     }
 
     preloadNext() {
@@ -105,13 +109,14 @@ function defineMergedVideo() {
       this.index = index;
       this.finished = false;
       if (resume) target.play().catch(() => undefined);
+      if (document.pictureInPictureElement === previous) target.requestPictureInPicture().catch(() => undefined);
       this.emit("timeupdate");
       this.emit("seeked");
     }
 
-    advance() {
+    advance(resume = true) {
       if (this.index + 1 < this.parts.length) {
-        this.switchTo(this.index + 1, 0, true);
+        this.switchTo(this.index + 1, 0, resume);
       } else if (this.loop) {
         this.switchTo(0, 0, true);
       } else {
@@ -132,7 +137,8 @@ function defineMergedVideo() {
     get currentTime() {
       const part = this.parts[this.index];
       if (!part) return 0;
-      return (part.start || 0) + Math.max(0, (this.live.currentTime || 0) - (part.trim || 0));
+      const at = Math.max(0, (this.live.currentTime || 0) - (part.trim || 0));
+      return (part.start || 0) + Math.min(at, part.span || at);
     }
 
     set currentTime(value) {

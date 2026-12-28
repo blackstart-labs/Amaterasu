@@ -34,7 +34,7 @@ nothing touches disk.
 
 <b>Destinations</b>: -ud
 Space or comma separated. Each one is looked up by name in your Leech Dumps
-(Leech Settings, -ud all picks every dump) before being treated as a raw id,
+(Leech Settings, -ud all picks every dump) and Clone Settings before being treated as a raw id,
 @username, pm, or id|topic_id. Duplicates are dropped.
 With no -ud the destinations from Clone Settings are used, then LEECH_DUMP_CHAT.
 
@@ -288,12 +288,13 @@ the task automatically merges in its default order without waiting.
 /cmd playlist-or-folder-link --merge -en default
 /cmd -i 3 --merge -n Combined.mkv
 
-Without -en, streams are copied without compression and must be compatible.
-With -en, supported video differences are normalized in one continuous encode.
-Unsafe audio, color, or profile differences stop with an explicit error.
-Embedded subtitles and matching font attachments are preserved; recognized external
-subtitle sidecars are associated with their video and shifted to the merged timeline.
-Missing, ambiguous, or incomplete sidecar pairs stop the merge with an error.
+Without -en, streams are copied without compression, so every video needs the same
+codec, resolution and audio format.
+With -en, different codecs, sizes, frame rates and audio channels are converted to one
+format. HDR and SDR videos cannot be mixed.
+Embedded subtitles and fonts are kept. External subtitles are added when they are named
+like their video, or share its S01E01 number.
+Anything that had to be left out is listed as a Merge Note when the task completes.
 Source cover art is omitted. Use -t to set a thumbnail for the upload.
 Torrent seeding and cloud-to-cloud transfer cannot be combined with --merge."""
 
@@ -577,7 +578,7 @@ def get_bot_commands():
         "JdLeech": "[link/file] Leech to Telegram using JDownloader",
         "NzbLeech": "[nzb] Leech to Telegram using Sabnzbd",
         "YtdlLeech": "[link] Leech YouTube, m3u8, Social Media and yt-dlp supported urls",
-        "Clone": "[link] Clone files/folders to GDrive",
+        "Clone": "[link] Clone GDrive/Rclone files or Telegram messages",
         "UserSet": "User personal settings",
         "ForceStart": "[gid/reply] Force start from queued task",
         "Count": "[link] Count no. of files/folders in GDrive",
@@ -628,7 +629,7 @@ def get_bot_commands():
         "Memory": "[SUDO] Memory usage, caches and an allocation profiler",
         "SpeedTest": "Test server download, upload, ping, and network details",
         "Telegraph": "[reply] Upload Image/Video (under 5MB) to Telegraph",
-        "FileToLink": "[reply/batch] Generate direct stream and download links for media files",
+        "FileToLink": "[reply/batch/t.me link] Stream and download links; -pl playlist, -m merged, -t cover, -ttl expiry, -d delete",
         "AutoRename": "[reply] Auto-Rename a file based on your template",
         "Sort": "Toggle file sorting mode and resend cached files alphabetically",
         "Setup": "[OWNER] Open the interactive setup wizard",
@@ -640,6 +641,11 @@ def get_bot_commands():
     if plugin_manager:
         for plugin_info in plugin_manager.list_plugins():
             if plugin_info.enabled and plugin_info.commands:
+                described = {
+                    name: item.description
+                    for item in plugin_info.manifest.commands
+                    for name in item.names
+                }
                 for cmd in plugin_info.commands:
                     if any(
                         cmd == existing
@@ -650,7 +656,9 @@ def get_bot_commands():
                     key = cmd.capitalize()
                     if key not in commands:
                         commands[key] = (
-                            plugin_info.description or f"Plugin command: {cmd}"
+                            described.get(cmd)
+                            or plugin_info.description
+                            or f"Plugin command: {cmd}"
                         )
 
     return commands
@@ -825,7 +833,7 @@ def get_help_string():
                 f"{cmd_str}: Create, replace, or download your private Google Drive token.pickle."
             )
         elif key == "FileToLink":
-            help_lines.append(f"{cmd_str} [reply|-i count|status]: Generate media links, playlists with ZIP downloads, or show streaming totals. Owner/sudo in private chat: {cmd_str} library, {cmd_str} index LAST_POST_LINK [rescan], {cmd_str} cancelindex.")
+            help_lines.append(f"{cmd_str} [reply|-i count|status]: Generate media links, playlists with ZIP downloads, or show streaming totals. Also takes a t.me link, -pl playlist, -m merged video, -t cover, -ttl expiry and -d delete. Owner/sudo in private chat: {cmd_str} library, {cmd_str} index LAST_POST_LINK [rescan], {cmd_str} cancelindex.")
         elif key == "Rename":
             help_lines.append(f"{cmd_str}: Toggle Rename Mode (automatically prompts you to rename files during PM sends or leech tasks).")
         elif key == "AutoRename":

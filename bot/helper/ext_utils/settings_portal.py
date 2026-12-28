@@ -9,6 +9,46 @@ class PortalError(Exception):
     pass
 
 
+# Every setting a file may carry, by stored type. An import is user input: a
+# name outside this table (maxtask, SUDO, ...) or a wrong type is refused.
+PORTABLE = {
+    bool: (
+        "AS_DOCUMENT AUTORENAME_ENABLED AUTO_FILETOLINK AUTO_THUMBNAIL BOT_PM "
+        "DUMP_MODE EQUAL_SPLITS GOFILE_AUTO_CREATE_FOLDER MEDIA_GROUP MEDIA_SPLIT "
+        "ONLY_LEECH_DUMP PRIVATE_OUTPUT SEEDR_DELETE_FOLDER SMART_AUTORENAME "
+        "STOP_DUPLICATE USER_AUTO_LEECH USER_TOKENS USE_DEFAULT_COOKIE drive_cat_mode"
+    ),
+    int: "AUTO_LEECH_MAX_LINKS STOP_DUPLICATE_MIN_SIZE YT_CATEGORY_ID",
+    list: (
+        "AUTO_LEECH_EXT BLACKLISTED_KEYWORDS CLONE_EXCLUDED_EXTENSIONS "
+        "EXCLUDED_EXTENSIONS YT_TAGS"
+    ),
+    dict: (
+        "AUDIO_METADATA CLONE_DUMP_CHATS CLONE_FILTERS DRIVE_CAT FFMPEG_CMDS "
+        "LEECH_DUMP METADATA SUBTITLE_METADATA UPLOAD_PATHS VIDEO_METADATA "
+        "YT_DLP_OPTIONS"
+    ),
+    str: (
+        "AUTORENAME_TEMPLATE BUZZHEAVIER_FOLDER_ID BUZZHEAVIER_TOKEN "
+        "CLONE_CONTENT_TYPE DEFAULT_UPLOAD DEVUPLOADS_FOLDER DEVUPLOADS_KEY "
+        "GDRIVE_ID GOFILE_FOLDER_ID GOFILE_TOKEN INDEX_URL LDUMP LEECH_CAPTION "
+        "LEECH_DUMP_CHAT LEECH_FONT LEECH_PREFIX LEECH_SUFFIX MEGA_EMAIL "
+        "MEGA_PASSWORD METADATA_CMDS NAME_SWAP NOTIFICATIONS PIXELDRAIN_KEY "
+        "RCLONE_FLAGS RCLONE_PATH SEEDR_EMAIL SEEDR_PASSWORD THUMBNAIL_LAYOUT "
+        "UPHOSTER_SERVICE VIKINGFILE_FOLDER VIKINGFILE_HASH YT_DESP "
+        "YT_PRIVACY_STATUS"
+    ),
+}
+KINDS = {name: kind for kind, names in PORTABLE.items() for name in names.split()}
+
+
+def _portable(name, value):
+    kind = KINDS.get(name)
+    if kind is None or type(value) is not kind:
+        return False
+    return kind is not list or all(isinstance(item, str) for item in value)
+
+
 class SettingsPortal:
     VERSION = 1
     KIND = "wzmlx-user-settings"
@@ -22,11 +62,15 @@ class SettingsPortal:
             "TERABOX_COOKIE",
         )
     )
-    PRIVILEGED = frozenset(("AUTH", "SUDO", "BLACKLIST", "is_auth", "is_sudo"))
+    PRIVILEGED = frozenset(
+        ("AUTH", "SUDO", "BLACKLIST", "is_auth", "is_sudo", "maxtask", "bmax_tasks")
+    )
     TRANSIENT = frozenset(
         ("VERIFY_TOKEN", "VERIFY_TIME", "token", "time", "thread_ids", "_id")
     )
-    BLOCKED = FILE_BACKED | PRIVILEGED | TRANSIENT
+    # A sealed session is login state; every bot asks for it once.
+    LOGIN = frozenset(("USER_SESSION",))
+    BLOCKED = FILE_BACKED | PRIVILEGED | TRANSIENT | LOGIN
 
     @staticmethod
     def _wipe(key):
@@ -39,7 +83,7 @@ class SettingsPortal:
         return {
             name: value
             for name, value in mine.items()
-            if name not in cls.BLOCKED and value not in (None, "")
+            if value != "" and _portable(name, value)
         }
 
     @classmethod
@@ -67,7 +111,10 @@ class SettingsPortal:
             raise PortalError("That file is not a settings export") from None
         if not isinstance(record, dict) or record.get("kind") != cls.KIND:
             raise PortalError("That file is not a settings export")
-        if int(record.get("v") or 0) > cls.VERSION:
+        version = record.get("v")
+        if not isinstance(version, int):
+            raise PortalError("That file is not a settings export")
+        if version > cls.VERSION:
             raise PortalError("That export was made by a newer bot, update first")
         return record
 
@@ -84,7 +131,7 @@ class SettingsPortal:
             raise PortalError("The export is unreadable") from None
         if not isinstance(body, dict):
             raise PortalError("The export is unreadable")
-        taken = {name: value for name, value in body.items() if name not in cls.BLOCKED}
+        taken = {name: value for name, value in body.items() if _portable(name, value)}
         refused = sorted(set(body) - set(taken))
         if not taken:
             raise PortalError("The export holds nothing that can be restored")

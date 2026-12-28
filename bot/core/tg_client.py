@@ -19,6 +19,7 @@ from inspect import iscoroutinefunction, signature
 from os import getenv
 from sys import exception
 from time import monotonic
+from types import SimpleNamespace
 
 import os as _os
 
@@ -792,6 +793,12 @@ def _configure_wzgram_socket_reader():
     tcp._recv_from_socket = guarded_receive
 
 
+async def _wait_for(awaitable, timeout):
+    """Python 3.12's wait_for; the 3.11 one can swallow a cancelled upload."""
+    async with _asyncio.timeout(timeout):
+        return await awaitable
+
+
 def _configure_wzgram_upload_module(save_file_module):
     """Bound retries and install cleanup compatibility only when needed."""
     save_file_module.MAX_RETRIES = min(
@@ -816,6 +823,9 @@ def _configure_wzgram_upload_module(save_file_module):
 
             stop_upload_workers._amaterasu_cancel_guard = True
             save_file_module._stop_workers = stop_upload_workers
+            save_file_module.asyncio = SimpleNamespace(
+                **{**vars(_asyncio), "wait_for": _wait_for}
+            )
         return "native"
 
     if not getattr(save_file_module.asyncio, "_amaterasu_queue_guard", False):
@@ -1172,16 +1182,17 @@ class TgClient:
                 cls.user = None
 
     @classmethod
-    async def get_user_chat(cls, chat_id):
+    async def get_user_chat(cls, chat_id, client=None):
+        client = client or cls.user
         try:
-            return await cls.user.get_chat(chat_id)
+            return await client.get_chat(chat_id)
         except (PeerIdInvalid, ChannelInvalid):
             if not isinstance(chat_id, int):
                 raise
             # Session strings do not include the private channel's cached access hash.
             LOGGER.info("Refreshing user-session peers for Telegram chat %s", chat_id)
             async with _asyncio.timeout(30):
-                async for dialog in cls.user.get_dialogs():
+                async for dialog in client.get_dialogs():
                     if dialog.chat.id == chat_id:
                         LOGGER.info("User session resolved Telegram chat %s from dialogs", chat_id)
                         return dialog.chat
@@ -1531,10 +1542,14 @@ class UserSessionPool:
         )
         try:
             await client.start()
-        except BaseException:
+        except BaseException as err:
             with suppress(Exception):
                 await client.stop()
-            raise
+            if not isinstance(err, Exception):
+                raise
+            raise TgLinkException(
+                f"Your Telegram session could not log in: {type(err).__name__}"
+            ) from None
         return client
 
     @staticmethod
@@ -1544,7 +1559,8 @@ class UserSessionPool:
 
     @classmethod
     async def _make_room(cls):
-        while len(cls._leases) >= cls.max_clients():
+        # The caller is already in _starting, so its own slot is counted here.
+        while len(cls._leases) + len(cls._starting) > cls.max_clients():
             idle = [
                 (lease.touched, uid)
                 for uid, lease in cls._leases.items()
@@ -1583,14 +1599,13 @@ class UserSessionPool:
                     lease = SessionLease(client)
                     lease.refs = 1
                     cls._leases[user_id] = lease
+                    cls._starting.pop(user_id, None)
             except BaseException as err:
                 cls._fail_and_consume(pending, err)
                 async with cls._lock:
                     cls._starting.pop(user_id, None)
                 raise
             pending.set_result(True)
-            async with cls._lock:
-                cls._starting.pop(user_id, None)
             return lease
 
     @classmethod

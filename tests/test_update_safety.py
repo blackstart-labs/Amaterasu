@@ -298,7 +298,7 @@ def test_startup_does_not_modify_tracked_sabnzbd_or_script_files():
     )
 
     assert "chmod +x setpkgs.sh" not in startup
-    assert 'create_subprocess_exec(*setpkgs_args)' in startup
+    assert '*setpkgs_args,' in startup
     assert 'configs/sabnzbd/SABnzbd.ini", "rb+"' not in startup
     assert 'configs/sabnzbd/SABnzbd.ini", "rb+"' not in db_handler
     assert 'open("configs/sabnzbd/SABnzbd.ini"' not in bot_init

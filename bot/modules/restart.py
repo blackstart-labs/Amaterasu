@@ -158,11 +158,8 @@ async def send_incomplete_task_message(cid, msg_id, msg):
         LOGGER.error(e)
 
 
-def _truncate(text, limit=110):
-    text = " ".join(str(text).split())
-    if len(text) <= limit:
-        return text
-    return f"{text[: limit - 3]}..."
+def _one_line(text):
+    return " ".join(str(text).split())
 
 
 def _task_command(text):
@@ -193,7 +190,7 @@ def _parse_pm_task_id(task_id):
 
 def _task_line(index, task):
     type_str = _get_task_type(task.get("command", ""))
-    title = escape(_truncate(task.get("name") or task.get("command") or task["_id"]))
+    title = escape(_one_line(task.get("name") or task.get("command") or task["_id"]))
     task_id = str(task["_id"])
     if task_id.startswith("pm:"):
         return f"\n{index}. {type_str} {title}"
@@ -208,7 +205,9 @@ async def _get_task_message(task):
         )
         return None, None
     try:
-        message, client_name = await get_tg_link_message(task["_id"])
+        message, client_name = await get_tg_link_message(
+            task["_id"], Config.OWNER_ID
+        )
     except Exception as e:
         LOGGER.error(f"Failed to fetch incomplete task message {task['_id']}: {e}")
         return None, None
@@ -270,10 +269,8 @@ async def _send_recovery_message_ui(message_or_target, user_id, tasks, now, is_e
         "☀️ <b>Bot Restarted</b>\n\n"
         f"You had <code>{len(tasks)}</code> incomplete task(s):"
     )
-    for index, task in enumerate(tasks[:20], start=1):
+    for index, task in enumerate(tasks, start=1):
         msg += _task_line(index, task)
-    if len(tasks) > 20:
-        msg += f"\n...and {len(tasks) - 20} more."
     msg += (
         "\n\nWhat would you like to do?"
         f"\n\n<code>{now.strftime('%d/%m/%y %I:%M:%S %p')} {Config.TIMEZONE}</code>"
@@ -300,10 +297,8 @@ async def _send_recovery_message_to_chat(cid, user_id, tasks, now):
         f"Please start the bot here: @{TgClient.bot.me.username} so I can DM you next time.\n\n"
         f"You had <code>{len(tasks)}</code> incomplete task(s):"
     )
-    for index, task in enumerate(tasks[:20], start=1):
+    for index, task in enumerate(tasks, start=1):
         msg += _task_line(index, task)
-    if len(tasks) > 20:
-        msg += f"\n...and {len(tasks) - 20} more."
     msg += (
         "\n\nWhat would you like to do?"
         f"\n\n<code>{now.strftime('%d/%m/%y %I:%M:%S %p')} {Config.TIMEZONE}</code>"
@@ -648,7 +643,7 @@ async def manage_incomplete_tasks(_, query):
     
     for i, task in enumerate(current_tasks, start=1):
         type_str = _get_task_type(task.get("command", ""))
-        title = escape(_truncate(task.get("name") or task["_id"], limit=40))
+        title = escape(_one_line(task.get("name") or task["_id"]))
         msg += f"<b>{start_idx + i}.</b> {type_str} <a href='{task['_id']}'>{title}</a>\n"
         
         short_id = _get_short_hash(task["_id"])

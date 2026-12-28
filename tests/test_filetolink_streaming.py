@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from contextlib import suppress
 from hashlib import sha256
 from html import escape
@@ -909,6 +909,7 @@ async def test_status_timer_refreshes_the_visible_filetolink_panel(monkeypatch):
         },
         "task_dict": {},
         "task_dict_lock": asyncio.Lock(),
+        "_status_locks": defaultdict(asyncio.Lock),
         "time": lambda: 100.0,
     }
     exec(

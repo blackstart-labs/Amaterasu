@@ -1,12 +1,39 @@
+import signal
 from re import IGNORECASE
 from re import compile as re_compile
 from re import error as re_error
+from threading import current_thread, main_thread
 
 DOC_ATTRS = ("document",)
 MEDIA_ATTRS = ("video", "audio", "photo", "animation", "voice", "video_note")
 ALL_ATTRS = DOC_ATTRS + MEDIA_ATTRS
 CONTENT_TYPES = ("doc", "med", "all")
 MAX_PATTERN = 500
+REGEX_SECONDS = 1
+
+
+def _regex_expired(*_):
+    raise ValueError(
+        f"A clone filter pattern ran longer than {REGEX_SECONDS}s, simplify it"
+    )
+
+
+def safe_search(pattern, text):
+    """Search with a time budget: a user's pattern can backtrack for hours.
+
+    ``re`` holds the GIL and the event loop, so neither a thread nor wait_for
+    can stop it; it does run signal handlers. Without SIGALRM (Windows) or off
+    the main thread the search is unbounded.
+    """
+    if not hasattr(signal, "setitimer") or current_thread() is not main_thread():
+        return pattern.search(text)
+    previous = signal.signal(signal.SIGALRM, _regex_expired)
+    signal.setitimer(signal.ITIMER_REAL, REGEX_SECONDS)
+    try:
+        return pattern.search(text)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def norm_extensions(value):
@@ -25,7 +52,7 @@ def matches_extension(name, exts):
 def compile_pattern(value, label):
     if not value:
         return None
-    value = value.strip()
+    value = str(value).strip()
     if value.startswith("[") and value.endswith("]"):
         value = value[1:-1].strip()
     if not value:
@@ -100,19 +127,21 @@ class MessageFilter:
         elif self.content_type == "med":
             if not has_any(message, MEDIA_ATTRS):
                 return "type"
-        elif not has_any(message, ALL_ATTRS) and not caption_of(message):
+        elif not getattr(message, "media", None) and not (
+            has_any(message, ALL_ATTRS) or caption_of(message)
+        ):
             return "type"
         name = file_name_of(message)
         if self.exts and matches_extension(name, self.exts):
             return "ext"
-        if self.name_in and not self.name_in.search(name):
+        if self.name_in and not safe_search(self.name_in, name):
             return "name"
-        if self.name_ex and self.name_ex.search(name):
+        if self.name_ex and safe_search(self.name_ex, name):
             return "name"
         caption = caption_of(message)
-        if self.cap_in and not self.cap_in.search(caption):
+        if self.cap_in and not safe_search(self.cap_in, caption):
             return "caption"
-        if self.cap_ex and self.cap_ex.search(caption):
+        if self.cap_ex and safe_search(self.cap_ex, caption):
             return "caption"
         return None
 

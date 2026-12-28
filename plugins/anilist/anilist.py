@@ -1,3 +1,4 @@
+from html import escape
 from urllib.parse import quote
 
 from markdown import markdown
@@ -9,11 +10,10 @@ from bot.helper.telegram_helper.button_build import ButtonMaker
 from bot.helper.telegram_helper.message_utils import edit_message, send_message
 
 from .api import cache_bytes, cache_clear, fetch_anime, fetch_character, fetch_manga
-from .render import DEFAULT_ANIME_TEMPLATE, anime_fields, fill
+from .render import DEFAULT_ANIME_TEMPLATE, anime_fields, clip, fill
 
 FALLBACK_IMAGE = "https://te.legra.ph/file/8a5155c0fc61cc2b9728c.jpg"
-SPOILER_LIMIT = 900
-CHARACTER_LIMIT = 700
+# These cards sit under a photo, where Telegram allows 1024 characters.
 
 
 class AniListPlugin(PluginBase):
@@ -34,12 +34,17 @@ def _template():
     return _settings().get("anime_template") or DEFAULT_ANIME_TEMPLATE
 
 
+def _section(title, rows, sep="\n\n"):
+    return f"<b>{title} :</b>\n\n" + sep.join(rows)
+
+
 def _plain(text):
     return markdown(text or "").replace("<p>", "").replace("</p>", "")
 
 
 async def _anime_view(media, user_id):
-    fields = anime_fields(media, _settings().get("description_limit", 500))
+    fields = anime_fields(media, _settings().get("description_limit", 0))
+    text = fill(_template(), fields)
     buttons = ButtonMaker()
     site_id = fields["siteid"]
     if fields["siteurl"]:
@@ -54,19 +59,21 @@ async def _anime_view(media, user_id):
         ("Characters 👥", "cha"),
     ):
         buttons.data_button(label, f"anime {user_id} {key} {site_id}")
-    return fill(_template(), fields), buttons.build_menu(3)
+    return text, buttons.build_menu(3)
 
 
 @new_task
 async def anime_command(_, message):
-    parts = message.text.split(" ", 1)
+    parts = message.text.split(maxsplit=1)
     if len(parts) == 1:
         return await send_message(
             message, "<i>Provide AniList ID / Anime Name / MyAnimeList ID</i>"
         )
     query = parts[1].strip()
-    variables = {"id": int(query)} if query.isdigit() else {"search": query}
-    media = await fetch_anime(**variables)
+    if query.isdigit():
+        media = await fetch_anime(id=int(query)) or await fetch_anime(idMal=int(query))
+    else:
+        media = await fetch_anime(search=query)
     if not media:
         return await send_message(message, "<i>Nothing found on AniList.</i>")
     text, markup = await _anime_view(media, message.from_user.id)
@@ -78,27 +85,38 @@ async def anime_command(_, message):
 
 
 def _tags(media):
-    return "<b>Tags :</b>\n\n" + "\n".join(
-        f'<a href="https://anilist.co/search/anime?genres={quote(tag["name"])}">'
-        f"{tag['name']}</a> {tag['rank']}%"
-        for tag in media.get("tags") or []
+    return _section(
+        "Tags",
+        [
+            f'<a href="https://anilist.co/search/anime?genres={quote(tag["name"])}">'
+            f"{escape(tag['name'])}</a> {tag['rank']}%"
+            for tag in media.get("tags") or []
+        ],
+        "\n",
     )
 
 
 def _links(media):
-    return "<b>External & Streaming Links :</b>\n\n" + "\n".join(
-        f'<a href="{link["url"]}">{link["site"]}</a>'
-        for link in media.get("externalLinks") or []
+    return _section(
+        "External &amp; Streaming Links",
+        [
+            f'<a href="{link["url"]}">{escape(link["site"])}</a>'
+            for link in media.get("externalLinks") or []
+        ],
+        "\n",
     )
 
 
 def _reviews(media):
     nodes = (media.get("reviews") or {}).get("nodes") or []
-    return "<b>Reviews :</b>\n\n" + "\n\n".join(
-        f'<a href="{item["siteUrl"]}">{item["summary"]}</a>\n'
-        f"<b>Score :</b> <code>{item['score']} / 100</code>\n"
-        f"<i>By {item['user']['name']}</i>"
-        for item in nodes[:8]
+    return _section(
+        "Reviews",
+        [
+            f'<a href="{item["siteUrl"]}">{escape(item["summary"] or "Review")}</a>\n'
+            f"<b>Score :</b> <code>{item['score']} / 100</code>\n"
+            f"<i>By {escape(item['user']['name'])}</i>"
+            for item in nodes
+        ],
     )
 
 
@@ -109,29 +127,29 @@ def _relations(media):
         node = edge.get("node") or {}
         title = node.get("title") or {}
         rows.append(
-            f'<a href="{node.get("siteUrl")}">{title.get("english") or title.get("romaji")}</a>'
-            f" ({title.get('romaji')})\n"
+            f'<a href="{node.get("siteUrl")}">{escape(str(title.get("english") or title.get("romaji")))}</a>'
+            f" ({escape(str(title.get('romaji')))})\n"
             f"<b>Format</b>: <code>{(node.get('format') or '').capitalize()}</code>\n"
             f"<b>Status</b>: <code>{(node.get('status') or '').capitalize()}</code>\n"
             f"<b>Average Score</b>: <code>{node.get('averageScore')}%</code>\n"
             f"<b>Source</b>: <code>{(node.get('source') or '').capitalize()}</code>\n"
             f"<b>Relation Type</b>: <code>{(edge.get('relationType') or 'N/A').capitalize()}</code>"
         )
-    return "<b>Relations :</b>\n\n" + "\n\n".join(rows)
+    return _section("Relations", rows)
 
 
 def _characters(media):
     edges = (media.get("characters") or {}).get("edges") or []
     rows = []
-    for edge in edges[:8]:
+    for edge in edges:
         node = edge.get("node") or {}
         name = node.get("name") or {}
         rows.append(
-            f'• <a href="{node.get("siteUrl")}">{name.get("full")}</a>'
+            f'• <a href="{node.get("siteUrl")}">{escape(str(name.get("full")))}</a>'
             f" ({name.get('native')})\n"
             f"<b>Role :</b> {(edge.get('role') or '').capitalize()}"
         )
-    return "<b>List of Characters :</b>\n\n" + "\n\n".join(rows)
+    return _section("List of Characters", rows)
 
 
 SECTIONS = {
@@ -191,14 +209,12 @@ async def _character_view(person, user_id):
             "🔍 View Spoiler", f"cha {user_id} spoil {person.get('id')}"
         )
         markup = buttons.build_menu(1)
-    if len(visible) > CHARACTER_LIMIT:
-        visible = f"{visible[:CHARACTER_LIMIT]}...."
     return header + _plain(visible), markup
 
 
 @new_task
 async def character_command(_, message):
-    parts = message.text.split(" ", 1)
+    parts = message.text.split(maxsplit=1)
     if len(parts) == 1:
         return await send_message(
             message,
@@ -233,8 +249,6 @@ async def character_callback(_, query):
 
     await query.answer("Alert !! Shh")
     hidden, _ = _spoiler_of(person.get("description") or "")
-    if len(hidden) > SPOILER_LIMIT:
-        hidden = f"{hidden[:SPOILER_LIMIT]}..."
     buttons = ButtonMaker()
     buttons.data_button("Back", f"cha {data[1]} home {data[3]}")
     await edit_message(
@@ -246,7 +260,7 @@ async def character_callback(_, query):
 
 @new_task
 async def manga_command(_, message):
-    parts = message.text.split(" ", 1)
+    parts = message.text.split(maxsplit=1)
     if len(parts) == 1:
         return await send_message(
             message, "<b>Format :</b>\n<code>/manga</code> <i>[search manga]</i>"
@@ -267,7 +281,10 @@ async def manga_command(_, message):
         lines.append(f"<b>Score</b> : <code>{media['averageScore']}</code>")
     if media.get("genres"):
         lines.append("<b>Genres</b> : " + ", ".join(f"#{g}" for g in media["genres"]))
-    description = (media.get("description") or "").replace("<br>", "")
+    description = clip(
+        (media.get("description") or "").replace("<br>", ""),
+        _settings().get("description_limit", 0),
+    )
     if description:
         lines.append(f"\n<i>{description}</i>")
 

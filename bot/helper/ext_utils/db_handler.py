@@ -59,6 +59,7 @@ class DbManager:
                 server_api=ServerApi("1"),
                 maxPoolSize=50,
                 minPoolSize=0,
+                tz_aware=True,
             )
             # Motor connects lazily; constructing a client does not verify DNS or access.
             await self._conn.admin.command("ping")
@@ -280,7 +281,13 @@ class DbManager:
             return
         data = user_data.get(user_id, {})
         data = data.copy()
-        for key in ("THUMBNAIL", "RCLONE_CONFIG", "TOKEN_PICKLE", "USER_COOKIE_FILE"):
+        for key in (
+            "THUMBNAIL",
+            "RCLONE_CONFIG",
+            "TOKEN_PICKLE",
+            "USER_COOKIE_FILE",
+            "TERABOX_COOKIE",
+        ):
             data.pop(key, None)
         pipeline = [
             {
@@ -304,6 +311,7 @@ class DbManager:
                                                     "RCLONE_CONFIG",
                                                     "TOKEN_PICKLE",
                                                     "USER_COOKIE_FILE",
+                                                    "TERABOX_COOKIE",
                                                 ],
                                             ]
                                         },
@@ -442,9 +450,9 @@ class DbManager:
         key,
         completed_indices=None,
         staged_drive_root="",
+        staged_drive_dirs=None,
         staged_links=None,
         staged_results=None,
-        completed_bytes=0,
     ):
         if self._return:
             return
@@ -453,12 +461,15 @@ class DbManager:
             update_data["staged_completed_indices"] = list(completed_indices)
         if staged_drive_root:
             update_data["staged_drive_root"] = staged_drive_root
+        if staged_drive_dirs:
+            update_data["staged_drive_dirs"] = [
+                [parent, name, folder]
+                for (parent, name), folder in staged_drive_dirs.items()
+            ]
         if staged_links is not None:
             update_data["staged_links"] = staged_links
         if staged_results is not None:
             update_data["staged_results"] = [list(r) for r in staged_results]
-        if completed_bytes:
-            update_data["staged_completed_bytes"] = completed_bytes
         await self._staged_tasks().update_one(
             {"_id": key}, {"$set": update_data}, upsert=True
         )
@@ -1041,45 +1052,6 @@ class DbManager:
     # ────────────────────────────────────────────────────────────────────
     # Phase 5.4 — Per-user usage statistics
     # ────────────────────────────────────────────────────────────────────
-    async def increment_user_stats(self, user_id, downloads=0, uploads=0,
-                                    bytes_downloaded=0, bytes_uploaded=0,
-                                    engine=None):
-        """Increment per-user usage stats. Called after each completed
-        task. Creates the user_stats document on first call (upsert).
-        engine is the engine name (e.g., 'aria2', 'qbit') — increments
-        the engines_used.<engine> counter."""
-        if self._return:
-            return
-        update = {
-            "$inc": {
-                "total_downloads": downloads,
-                "total_uploads": uploads,
-                "bytes_downloaded": bytes_downloaded,
-                "bytes_uploaded": bytes_uploaded,
-            },
-            "$set": {"last_active": datetime.now(UTC)},
-        }
-        if engine:
-            update["$inc"][f"engines_used.{engine}"] = 1
-        try:
-            await self.db.user_stats.update_one(
-                {"user_id": user_id}, update, upsert=True
-            )
-        except PyMongoError as e:
-            LOGGER.error(f"increment_user_stats error: {e}")
-
-    async def get_user_stats(self, user_id):
-        """Return the stats document for user_id, or None."""
-        if self._return:
-            return None
-        try:
-            return await self.db.user_stats.find_one(
-                {"user_id": user_id}, {"_id": 0}
-            )
-        except PyMongoError as e:
-            LOGGER.error(f"get_user_stats error: {e}")
-            return None
-
     async def add_user_daily_usage(self, user_id, bytes_):
         """Add bytes to the user's daily usage counter. Resets lazily
         (check on next request, not via cron)."""

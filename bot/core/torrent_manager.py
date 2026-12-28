@@ -47,12 +47,24 @@ def _qbit_password():
     )
 
 
+def aria2_secret():
+    # An external aria2 only has a secret when its operator gives us one.
+    if environ.get("ARIA2_RPC_URL"):
+        return environ.get("ARIA2_RPC_SECRET") or None
+    return derive_service_password(
+        (Config.BOT_TOKEN or "").split(":", 1)[0] or "0",
+        "aria2",
+    )
+
+
 async def _connect_aria2(retries=30, delay=2):
     from aioaria2.exceptions import Aria2rpcException
     aria2_rpc_url = environ.get("ARIA2_RPC_URL", "http://localhost:6800/jsonrpc")
     for i in range(retries):
         try:
-            return await Aria2WebsocketClient.new(aria2_rpc_url)
+            return await Aria2WebsocketClient.new(
+                aria2_rpc_url, token=aria2_secret()
+            )
         except Aria2rpcException:
             if i == retries - 1:
                 raise

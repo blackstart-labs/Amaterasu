@@ -16,7 +16,6 @@ import pytest
 
 from bot.helper.ext_utils.merge_fonts import namespace_font
 from bot.helper.ext_utils.merge_media import (
-    _check_selected_streams,
     _font_names,
     _json_command,
     _mkvmerge_binary,
@@ -603,14 +602,11 @@ def test_continuous_profile_rejects_settings_it_cannot_honor():
     })
 
 
-def test_data_is_rejected_but_attached_cover_is_not_timeline_video():
-    with pytest.raises(ValueError, match="data stream"):
-        _check_selected_streams([{"streams": [{"codec_type": "data"}]}])
+def test_attached_cover_is_not_timeline_video():
     probe = {"streams": [
         {"codec_type": "video", "disposition": {"attached_pic": 1}, "duration": "500", "start_time": "-2"},
         {"codec_type": "video", "index": 1, "duration": "2", "start_time": "0"},
     ]}
-    _check_selected_streams([probe])
     assert _video_span(probe) == 2
     assert _origin(probe) == 0
 
@@ -877,8 +873,8 @@ async def test_external_ass_is_associated_with_only_its_episode(media):
     sidecar = root / "second-without-subtitles.en.forced.ass"
     sidecar.write_text(_ass("External", 28, "&H00FFFFFF"), encoding="utf-8")
     selected = [files[0], no_sub, files[2]]
-    association = associate_sidecars(list(map(str, selected)), [str(sidecar)])
-    assert association == {str(no_sub): [str(sidecar)]}
+    association, unmatched = associate_sidecars(list(map(str, selected)), [str(sidecar)])
+    assert association == {str(no_sub): [str(sidecar)]} and not unmatched
     output, error = await merge_copy(
         _listener(), list(map(str, selected)), str(root / "external.mkv"),
         [_probe(path, "-show_streams", "-show_format") for path in selected],
@@ -895,10 +891,10 @@ async def test_external_ass_is_associated_with_only_its_episode(media):
     assert external["properties"]["forced_track"] is True
 
 
-def test_unmatched_sidecar_is_an_explicit_error(media):
+def test_unmatched_sidecar_is_reported(media):
     root, files = media
-    with pytest.raises(ValueError, match="association is missing"):
-        associate_sidecars(list(map(str, files)), [str(root / "unrelated.en.ass")])
+    unrelated = str(root / "unrelated.en.ass")
+    assert associate_sidecars(list(map(str, files)), [unrelated]) == ({}, [unrelated])
 
 
 @pytest.mark.parametrize("extension,content", [
@@ -911,7 +907,7 @@ async def test_text_sidecar_formats_remain_selectable(media, extension, content)
     sidecar = root / f"1_en.{extension}"
     sidecar.write_text(content, encoding="utf-8")
     selected = list(map(str, files[:2]))
-    association = associate_sidecars(selected, [str(sidecar)])
+    association, _ = associate_sidecars(selected, [str(sidecar)])
     output, error = await merge_copy(
         _listener(), selected, str(root / f"external-{extension}.mkv"),
         [_probe(path, "-show_streams", "-show_format") for path in selected],
@@ -962,7 +958,7 @@ def test_ass_named_style_resets_follow_namespaced_styles():
 
 
 @pytest.mark.asyncio
-async def test_encode_accepts_equivalent_implicit_range_and_rejects_explicit_color_changes(media):
+async def test_encode_converts_sdr_range_and_rejects_mixed_hdr(media):
     root, files = media
     selected = list(map(str, files[:2]))
     profile = {"video_codec": "libx264", "audio_codec": "aac", "video_params": {"preset": "ultrafast"}}
@@ -972,13 +968,14 @@ async def test_encode_accepts_equivalent_implicit_range_and_rejects_explicit_col
     videos[1]["color_range"] = "tv"
     output, error = await merge_encode(_listener(), selected, str(root / "implicit-limited-range.mkv"), probes, profile)
     assert output and not error
-    for field, value in (("color_range", "pc"), ("color_transfer", "smpte2084")):
-        original = videos[1].get(field)
-        videos[1][field] = value
-        output, error = await merge_encode(_listener(), selected, str(root / f"unsafe-{field}.mkv"), probes, profile)
-        assert output is False
-        assert "color or HDR" in error
-        videos[1][field] = original
+    videos[1]["color_range"] = "pc"
+    output, error = await merge_encode(_listener(), selected, str(root / "mixed-range.mkv"), probes, profile)
+    assert output, error
+    assert _probe(output, "-show_streams")["streams"][0]["color_range"] == "tv"
+    videos[1]["color_transfer"] = "smpte2084"
+    output, error = await merge_encode(_listener(), selected, str(root / "mixed-hdr.mkv"), probes, profile)
+    assert output is False
+    assert "HDR" in error
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
@@ -1004,7 +1001,7 @@ async def test_srt_sidecars_join_across_missing_interval_and_keep_languages(medi
     listener = _listener()
     output, error = await merge_copy(listener, selected, str(root / "continuous-srt.mkv"),
                                      [_probe(path, "-show_streams", "-show_format") for path in selected],
-                                     sidecars=associate_sidecars(selected, sidecars))
+                                     sidecars=associate_sidecars(selected, sidecars)[0])
     assert not error
     info = _probe(output, "-show_streams", "-show_packets", "-show_chapters")
     tracks = [stream for stream in info["streams"] if stream["codec_type"] == "subtitle"]
@@ -1018,20 +1015,20 @@ async def test_srt_sidecars_join_across_missing_interval_and_keep_languages(medi
 
 
 @pytest.mark.asyncio
-async def test_incompatible_ass_settings_stop_instead_of_separate_episode_tracks(media):
+async def test_incompatible_ass_settings_keep_separate_tracks_and_say_so(media):
     root, files = media
     alternate = root / "alternate-resolution.ass"
-    alternate.write_text(_ass("Alternate", 32, "&H0000FFFF").replace("PlayResX: 640", "PlayResX: 1280"), encoding="utf-8")
+    alternate.write_text(_ass("Alternate", 32, "&H0000FFFF").replace("PlayResX: 640", "Collisions: Reverse\nPlayResX: 1280"), encoding="utf-8")
     second = root / "alternate-header.mkv"
     _run("ffmpeg", "-v", "error", "-y", "-i", str(files[1]), "-i", str(alternate),
          "-map", "0:v", "-map", "0:a", "-map", "1:s", "-c", "copy", str(second))
     selected = [str(files[0]), str(second)]
-    output, error = await merge_copy(_listener(), selected, str(root / "separate-resolution.mkv"),
+    listener = _listener()
+    output, error = await merge_copy(listener, selected, str(root / "separate-resolution.mkv"),
                                      [_probe(path, "-show_streams", "-show_format") for path in selected])
-    assert output is False
-    assert "one continuous" in error
-    assert "playresx" in error
-    assert not (root / "separate-resolution.mkv").exists()
+    assert output, error
+    assert [s["codec_name"] for s in _probe(output, "-show_streams")["streams"] if s["codec_type"] == "subtitle"] == ["ass", "ass"]
+    assert any("2 separate tracks" in note for note in listener.merge_notes)
 
 
 @pytest.mark.asyncio

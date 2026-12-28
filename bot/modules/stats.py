@@ -277,10 +277,10 @@ async def get_stats(event, key="home"):
 
         if processes:
             for i, proc in enumerate(processes, 1):
-                name = escape(proc.get("name", "Unknown")[:15])
+                name = escape(proc.get("name", "Unknown"))
                 cpu = proc.get("cpu_percent", 0)
                 mem = proc.get("memory_percent", 0)
-                user = escape(proc.get("username", "Unknown")[:8])
+                user = escape(proc.get("username", "Unknown"))
                 prefix_top = "┌─" if i == 1 else "├─"
                 prefix_bot = "├─" if i < len(processes) else "└─"
                 msg += f"{prefix_top} {i:02d} {name} (PID:{proc['pid']})\n"

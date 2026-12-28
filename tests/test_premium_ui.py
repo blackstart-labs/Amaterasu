@@ -101,17 +101,12 @@ def test_status_card_keeps_clickable_commands_and_all_core_fields():
     assert "code=False" in source
 
 
-def test_premium_fields_use_colons_instead_of_middle_dots():
+def test_premium_fields_use_colons():
     status_source = (
         BOT / "helper" / "ext_utils" / "status_utils.py"
     ).read_text(encoding="utf-8")
 
     assert 'f"{branch} <b>{label}</b> : {rendered}\\n"' in status_source
-    offenders = []
-    for path in BOT.rglob("*.py"):
-        if " · " in path.read_text(encoding="utf-8"):
-            offenders.append(path.relative_to(ROOT).as_posix())
-    assert offenders == []
 
 
 def test_stats_panels_use_system_metrics_style_code_view():

@@ -1,8 +1,9 @@
 import re
 from asyncio import gather, sleep
 from contextlib import suppress
+from html import escape
 from os import path as ospath
-from os import walk
+from os import rmdir, unlink, walk
 from re import sub
 from secrets import token_hex
 from shlex import split
@@ -47,7 +48,6 @@ from .ext_utils.files_utils import (
     get_base_name,
     get_path_size,
     is_archive,
-    is_archive_split,
     is_first_archive_split,
     split_file,
 )
@@ -71,8 +71,16 @@ from .ext_utils.media_utils import (
     take_ss,
 )
 from .ext_utils.merge_media import associate_sidecars
-from .ext_utils.merge_order import episode_sort_key
+from .ext_utils.merge_order import episode_sort_key, sample_files
 from .ext_utils.metadata_utils import MetadataProcessor
+from .ext_utils.status_utils import get_readable_file_size
+from .ext_utils.task_guard import (
+    check_ffmpeg_commands,
+    check_rclone_config_file,
+    check_rclone_flags,
+    ensure_public_url,
+    is_sudo_user,
+)
 from .ext_utils.telegram_destinations import (
     format_leech_dump_destination,
     normalize_named_leech_dumps,
@@ -132,6 +140,44 @@ MERGE_VIDEO_EXTENSIONS = {
 
 
 MAX_EXTRACT_PASSES = 3
+# Later passes only open real archives: is_archive() also covers .exe, .dll, .iso
+# or .cbz, which are the wanted content once the outer archive is open.
+NESTED_ARCHIVE_RE = re.compile(
+    r"\.(?:zip|rar|7z|tar|tgz|tbz2|tar\.(?:gz|bz2|xz))(?:\.0*1)?$", re.I
+)
+
+
+def _archive_set(name):
+    """Key shared by all volumes of one archive (x.part1.rar, x.r00, x.zip.002)."""
+    for kind, pattern in (
+        ("part", r"\.part\d+\.rar$"),
+        ("num", r"\.(rar|7z|zip)\.\d+$"),
+        ("rar", r"\.(?:rar|r\d+)$"),
+        ("zip", r"\.(?:zip|z\d+)$"),
+    ):
+        if match := re.search(pattern, name.strip(), re.I):
+            return kind, name[: match.start()], (match.group(1) if match.re.groups else "").lower()
+    return "file", name, ""
+
+
+def _tree(path):
+    return {
+        ospath.join(root, name)
+        for root, dirs, files in walk(path)
+        for name in (*dirs, *files)
+    }
+
+
+def _discard_partial_extract(path, before):
+    """Remove what a failed extraction left behind, deepest entries first."""
+    for entry in sorted(_tree(path) - before, key=len, reverse=True):
+        with suppress(OSError):
+            if ospath.isdir(entry) and not ospath.islink(entry):
+                rmdir(entry)
+            else:
+                unlink(entry)
+    with suppress(OSError):
+        rmdir(path)
 
 
 class TaskConfig:
@@ -240,6 +286,7 @@ class TaskConfig:
         self.is_merge = False
         self.merge_output_name = ""
         self.merge_plan_id = ""
+        self.merge_notes = []
         self.merge_source_position = 1
         self.encode_profile = None
         self.encode_metadata = {}
@@ -300,11 +347,11 @@ class TaskConfig:
         if value.startswith(("http://", "https://")):
             parsed = urlparse(value)
             name = unquote(ospath.basename(parsed.path.rstrip("/")))
-            return (name or parsed.netloc or value)[:240]
+            return name or parsed.netloc or value
         if value.startswith("magnet:"):
             return f"Torrent source {position}"
         if value:
-            return value[:240]
+            return value
         return f"Item {position}"
 
     @classmethod
@@ -324,7 +371,7 @@ class TaskConfig:
                 None,
             )
             if media is not None and getattr(media, "file_name", None):
-                return str(media.file_name)[:240]
+                return str(media.file_name)
             text = getattr(message, "text", None) or getattr(message, "caption", None)
             if text:
                 return cls._merge_value_label(str(text).splitlines()[0], position)
@@ -475,6 +522,9 @@ class TaskConfig:
                 candidate["ordinal"] = len(files) + 1
                 candidate["key"] = str(candidate.get("name", ""))
             files.append(candidate)
+        if not self.is_ytdlp:
+            samples = sample_files([str(item.get("name", "")) for item in files])
+            files = [item for item in files if str(item.get("name", "")) not in samples]
         if files:
             await sync_to_async(
                 replace_merge_source_files,
@@ -552,6 +602,8 @@ class TaskConfig:
                     f"Rclone config not found: {config_path}. "
                     "Ask the bot owner to provide one, or upload your own via /userset."
                 )
+            if config_path != "rclone.conf" and not is_sudo_user(self.user_id):
+                await check_rclone_config_file(config_path)
         elif (
             status == "dl"
             and is_gdrive_link(path)
@@ -688,6 +740,15 @@ class TaskConfig:
             self.user_id,
         )
 
+    async def _check_user_input(self):
+        if is_sudo_user(self.user_id):
+            return
+        for url in (self.link, *getattr(self, "multi_urls", ())):
+            await ensure_public_url(url)
+        check_rclone_flags(self.rc_flags or self.user_dict.get("RCLONE_FLAGS") or "")
+        if isinstance(self.ffmpeg_cmds, list):
+            check_ffmpeg_commands(self.ffmpeg_cmds)
+
     async def before_start(self, *, auto_drive_category=False):
         await self._prepare_leech_dumps()
         self.name_swap = (
@@ -708,9 +769,21 @@ class TaskConfig:
         if getattr(self, "is_tg_clone", False):
             await self._set_clone_options()
             return
+        await self._check_user_input()
         self.blacklisted_keywords = self.user_dict.get("BLACKLISTED_KEYWORDS") or (
             blacklisted_keywords if "BLACKLISTED_KEYWORDS" not in self.user_dict else []
         )
+        if self.blacklisted_keywords:
+            from .ext_utils.task_manager import check_blacklisted_keywords
+
+            is_bl, bl_kw = await check_blacklisted_keywords(
+                self, f"{self.name} {self.link}"
+            )
+            if is_bl:
+                raise ValueError(
+                    "Task cancelled! Name/Link contains blacklisted keyword: "
+                    + escape(bl_kw)
+                )
         if not self.rc_flags:
             if self.user_dict.get("RCLONE_FLAGS"):
                 self.rc_flags = self.user_dict["RCLONE_FLAGS"]
@@ -834,6 +907,8 @@ class TaskConfig:
                     if key in ffmpeg_dict
                     for value in ffmpeg_dict[key]
                 ]
+                if not is_sudo_user(self.user_id):
+                    check_ffmpeg_commands(self.ffmpeg_cmds)
             elif "FFMPEG_CMDS" not in self.user_dict and Config.FFMPEG_CMDS:
                 ffmpeg_dict = Config.FFMPEG_CMDS
                 self.ffmpeg_cmds = [
@@ -1117,7 +1192,8 @@ class TaskConfig:
                     ]:
                         member = await chat.get_member(uploader_id)
                         if (
-                            not member.privileges.can_manage_chat
+                            not member.privileges
+                            or not member.privileges.can_manage_chat
                             or not member.privileges.can_delete_messages
                         ):
                             if self.transmission_mode == "bot":
@@ -1199,7 +1275,7 @@ class TaskConfig:
 
             if self.thumb and self.thumb != "none":
                 if is_telegram_link(self.thumb):
-                    msg = (await get_tg_link_message(self.thumb))[0]
+                    msg = (await get_tg_link_message(self.thumb, self.user_id))[0]
                     self.thumb = (
                         await create_thumb(msg) if msg.photo or msg.document else ""
                     )
@@ -1351,6 +1427,16 @@ class TaskConfig:
                     return list(reversed(collected))
         return []
 
+    async def _release_unstarted_siblings(self, count):
+        """Stop finished -m tasks from waiting for items that will never start."""
+        if count <= 0 or not self.same_dir:
+            return
+        async with task_dict_lock:
+            for shared in self.same_dir.values():
+                shared["total"] -= count
+                if self.is_merge and not shared.get("error"):
+                    shared["error"] = "One merge input did not start."
+
     async def _record_unstarted_multi_leech(self, summary, count, error):
         if self.is_merge and self.folder_name in self.same_dir:
             async with task_dict_lock:
@@ -1390,9 +1476,7 @@ class TaskConfig:
                 self.message, f"{self.tag} Multi Task has been cancelled!"
             )
             await send_status_message(self.message)
-            async with task_dict_lock:
-                for fd_name in self.same_dir:
-                    self.same_dir[fd_name]["total"] -= self.multi
+            await self._release_unstarted_siblings(self.multi - 1)
             await self._record_unstarted_multi_leech(
                 multi_leech_summary,
                 self.multi - 1,
@@ -1418,6 +1502,7 @@ class TaskConfig:
             )
             if not isinstance(next_source, Message):
                 multi_tags.discard(self.multi_tag)
+                await self._release_unstarted_siblings(self.multi - 1)
                 await self._record_unstarted_multi_leech(
                     multi_leech_summary,
                     self.multi - 1,
@@ -1434,6 +1519,7 @@ class TaskConfig:
                 msgts += f"\n• <b>Cancel Multi:</b> <i>/{BotCommands.CancelTaskCommand[1]}_{self.multi_tag}</i>"
             nextmsg = await send_message(next_source, msgts)
         if not isinstance(nextmsg, Message):
+            await self._release_unstarted_siblings(self.multi - 1)
             await self._record_unstarted_multi_leech(
                 multi_leech_summary,
                 self.multi - 1,
@@ -1444,6 +1530,7 @@ class TaskConfig:
             chat_id=self.message.chat.id, message_ids=nextmsg.id
         )
         if not isinstance(nextmsg, Message):
+            await self._release_unstarted_siblings(self.multi - 1)
             await self._record_unstarted_multi_leech(
                 multi_leech_summary,
                 self.multi - 1,
@@ -1455,6 +1542,7 @@ class TaskConfig:
         else:
             nextmsg.sender_chat = self.user
         if intervals["stopAll"]:
+            await self._release_unstarted_siblings(self.multi - 1)
             await self._record_unstarted_multi_leech(
                 multi_leech_summary,
                 self.multi - 1,
@@ -1469,7 +1557,7 @@ class TaskConfig:
             next_task_kwargs["multi_leech_summary"] = multi_leech_summary
         next_task_kwargs["leech_dump_context"] = self.leech_dump_context
 
-        await obj(
+        task = obj(
             client=self.client,
             message=nextmsg,
             is_qbit=self.is_qbit,
@@ -1482,7 +1570,13 @@ class TaskConfig:
             multi_tag=self.multi_tag,
             options=self.options,
             **next_task_kwargs,
-        ).new_event()
+        )
+        try:
+            await task.new_event()
+        finally:
+            # multi stays 0 when the item was refused before it joined the group.
+            if not task.multi:
+                await self._release_unstarted_siblings(self.multi - 1)
 
     async def init_bulk(self, input_list, bulk_start, bulk_end, obj):
         if Config.DISABLE_BULK:
@@ -1582,18 +1676,18 @@ class TaskConfig:
         # archive path is tried once and passes are capped, so a failing or
         # self-containing archive cannot loop forever.
         attempted = set()
-        failed_dirs = set()
         for pass_count in range(1, MAX_EXTRACT_PASSES + 1):
             found = False
             for dirpath, _, files in await sync_to_async(
                 walk, self.up_dir or self.dir, topdown=False
             ):
                 code = 0
-                directory_processed = False
-                directory_failed = False
+                extracted = set()
                 for file_ in files:
                     if self.is_cancelled:
                         return False
+                    if pass_count > 1 and not NESTED_ARCHIVE_RE.search(file_.strip()):
+                        continue
                     if (
                         is_first_archive_split(file_)
                         or is_archive(file_)
@@ -1604,18 +1698,26 @@ class TaskConfig:
                             continue
                         attempted.add(f_path)
                         found = True
-                        directory_processed = True
                         self.proceed_count += 1
                         if self.is_file and pass_count == 1:
-                            dest_path = t_path = get_base_name(f_path)
+                            # "x.7z.001" has no archive extension at its end.
+                            dest_path = t_path = get_base_name(
+                                f_path if is_archive(f_path) else ospath.splitext(f_path)[0]
+                            )
                         else:
                             dest_path = dirpath
                         if not self.is_file:
                             self.subname = file_
+                        before = await sync_to_async(_tree, dest_path)
                         code = await sevenz.extract(f_path, dest_path, pswd)
-                        if code != 0:
-                            directory_failed = True
-                            failed_dirs.add(dirpath)
+                        if self.is_cancelled:
+                            return code
+                        if code == 0:
+                            extracted.add(_archive_set(file_))
+                        else:
+                            await sync_to_async(
+                                _discard_partial_extract, dest_path, before
+                            )
                             if pass_count == 1:
                                 extraction_failed = True
                             else:
@@ -1625,24 +1727,17 @@ class TaskConfig:
                                     "Nested archive extraction failed, keeping: %s",
                                     f_path,
                                 )
-                if self.is_cancelled:
-                    return code
-                if (
-                    directory_processed
-                    and not directory_failed
-                    and dirpath not in failed_dirs
-                ):
-                    for file_ in files:
-                        if is_archive_split(file_) or is_archive(file_):
-                            del_path = ospath.join(dirpath, file_)
-                            try:
-                                await remove(del_path)
-                            except Exception as error:
-                                self.is_cancelled = True
-                                await self.on_download_error(
-                                    f"Could not remove extracted archive {file_}: {error}"
-                                )
-                                return dl_path
+                for file_ in files:
+                    if _archive_set(file_) in extracted:
+                        del_path = ospath.join(dirpath, file_)
+                        try:
+                            await remove(del_path)
+                        except Exception as error:
+                            self.is_cancelled = True
+                            await self.on_download_error(
+                                f"Could not remove extracted archive {file_}: {error}"
+                            )
+                            return dl_path
             if not found:
                 break
         if extraction_failed:
@@ -2091,6 +2186,27 @@ class TaskConfig:
         ]
         videos = []
         unreadable_videos = []
+
+        def source_of(path):
+            first = ospath.relpath(path, dl_path).replace("\\", "/").split("/", 1)[0]
+            return first if first.startswith(".merge-source-") else ""
+
+        if not self.is_ytdlp and not self.is_file:
+            playable = {}
+            for path in paths:
+                if ospath.splitext(path)[1].casefold() in MERGE_VIDEO_EXTENSIONS:
+                    source = source_of(path)
+                    playable.setdefault(source, []).append(ospath.relpath(path, ospath.join(dl_path, source)))
+            samples = {
+                ospath.normpath(ospath.join(dl_path, source, name))
+                for source, names in playable.items() for name in sample_files(names)
+            }
+            if samples:
+                paths = [path for path in paths if ospath.normpath(path) not in samples]
+                self.merge_notes.append(
+                    "Sample videos were left out: "
+                    + ", ".join(sorted(ospath.basename(path) for path in samples)) + "."
+                )
         for offset in range(0, len(paths), 4):
             batch = paths[offset : offset + 4]
             media_types = await gather(*(get_document_type(path) for path in batch))
@@ -2114,21 +2230,25 @@ class TaskConfig:
             )
             return False
 
-        try:
-            sidecars = associate_sidecars(videos, external_subtitles)
-        except ValueError as error:
-            await self.on_download_error(str(error))
-            return False
+        sidecars, unmatched = associate_sidecars(videos, external_subtitles)
+        if unmatched:
+            self.merge_notes.append(
+                "Subtitle files that match no single video were left out: "
+                + ", ".join(ospath.basename(path) for path in unmatched)
+                + ". Name each one like its video to include it."
+            )
 
         required = sum(ospath.getsize(path) for path in videos)
         output_dir = ospath.dirname(dl_path)
         reserve = max(64 * 1024**2, required // 100)
         # The copy backend holds an A/V intermediate and a final candidate
         # while the downloaded sources are still present.
-        if disk_usage(output_dir).free < required * 2 + reserve:
+        free = disk_usage(output_dir).free
+        if free < required * 2 + reserve:
             await self.on_download_error(
-                "There is not enough free disk space for the A/V intermediate, "
-                "final merge candidate, and a safe working reserve."
+                "There is not enough free disk space to merge. It needs "
+                f"{get_readable_file_size(required * 2 + reserve)} besides the downloads "
+                f"and {get_readable_file_size(free)} is free."
             )
             return False
 
@@ -2177,6 +2297,8 @@ class TaskConfig:
                 sync_merge_final_files,
                 self.merge_plan_id,
                 final_items,
+                # A subtitle sent as its own link is a source without a video.
+                len({source_of(path) for path in paths} - {source_of(path) for path in videos} - {""}),
             )
             if not plan:
                 await self.on_download_error(
@@ -2230,15 +2352,26 @@ class TaskConfig:
             task_dict[self.mid] = FFmpegStatus(self, ffmpeg, gid, "Merge")
         await self.update_merge_plan_status("processing", locked=True)
 
+        def without_extension(name):
+            # "Show.S01.1080p" has no extension, so only a real one is removed.
+            stem, extension = ospath.splitext(name)
+            return stem if extension.casefold() in MERGE_VIDEO_EXTENSIONS else name
+
         requested = ospath.basename(self.merge_output_name.strip())
         if requested:
-            base = ospath.splitext(requested)[0] or "Merged"
+            base = without_extension(requested) or "Merged"
         else:
-            base = ospath.splitext(ospath.basename(dl_path.rstrip("/")))[0]
+            base = without_extension(ospath.basename(dl_path.rstrip("/")))
             if base.casefold() == "merged":
                 base = "Combined"
             base = f"{base or 'Merged'} [Merged]"
+        # File systems allow 255 bytes; leave room for the extension and a number.
+        base = base.encode()[:240].decode(errors="ignore")
         output = ospath.join(output_dir, f"{base}.mkv")
+        number = 2
+        while ospath.exists(output):
+            output = ospath.join(output_dir, f"{base} ({number}).mkv")
+            number += 1
 
         async with ff_lock:
             if self.is_cancelled:

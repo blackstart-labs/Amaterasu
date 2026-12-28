@@ -1,6 +1,7 @@
 import re
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 from logging import getLogger
 from os import path as ospath
@@ -23,18 +24,6 @@ class SmartMediaType(str, Enum):  # noqa: UP042
     UNKNOWN = "unknown"
 
 
-class SmartRenameError(Exception):
-    pass
-
-
-class SmartRenameLengthError(SmartRenameError):
-    pass
-
-
-class SmartRenameMetadataError(SmartRenameError):
-    pass
-
-
 @dataclass
 class SmartFilenameContext:
     original_filename: str
@@ -51,8 +40,15 @@ class SmartFilenameContext:
     media_type: SmartMediaType = SmartMediaType.UNKNOWN
     is_anime: bool = False
     has_explicit_season: bool = False
+    # Name alone is not proof of the identity: rename only on a provider match.
+    needs_match: bool = False
+    # False when there is not even enough to look the title up.
+    searchable: bool = True
+    # The part of the name after the title, where release tags live.
+    release_tags: str = ""
 
     ott: str | None = None
+    source: str | None = None
     filename_quality: str | None = None
     filename_codec: str | None = None
     filename_audio: str | None = None
@@ -93,6 +89,7 @@ class MetadataSnapshot:
     episode_title: str | None = None
     media_type: SmartMediaType = SmartMediaType.UNKNOWN
     is_anime: bool = False
+    identity: str = ""
 
     quality: str | None = None
     source_tokens: tuple[str, ...] = ()
@@ -126,6 +123,7 @@ class SmartNameParts:
     episode_title: str | None = None
     quality: str | None = None
     ott: str | None = None
+    source: str | None = None
     audio: str | None = None
     codec: str | None = None
     esubs: bool = False
@@ -143,27 +141,63 @@ _SPLIT_PATTERN_RE = re.compile(
     r")$"
 )
 
-_VIDEO_EXT_RE = _SPLIT_PATTERN_RE
+_START = r"(?i)(?:^|(?<=[\s.\-\[(]))"
+_END = r"(?:v\d)?(?!\w)"
 
-_RANGE_RE = re.compile(
-    r"(?i)(?:^|[\s_.-])S(?P<season>\d{1,2})\s*E(?P<start>\d{1,4})\s*(?:-|–|~|\+|&|,|to|and)\s*E?(?P<end>\d{1,4})\b"
+# Season and episode are both written out.
+_EXPLICIT_EPISODE_RES = (
+    re.compile(
+        _START + r"S(?P<season>\d{1,2})[\s.\-]*EP?(?P<start>\d{1,4})"
+        r"(?:(?:[\s.]*(?:[-–~+&,]|to|and)?[\s.]*EP?|[-–~+&])(?P<end>\d{1,4}))*" + _END
+    ),
+    re.compile(
+        _START + r"(?P<season>\d{1,2})x(?!26[45])(?P<start>\d{2,3})"
+        r"(?:-(?:\d{1,2}x)?(?P<end>\d{2,3}))?" + _END
+    ),
+    re.compile(
+        _START + r"Season[\s.\-]*(?P<season>\d{1,2})[\s.,\-]*(?:Episodes?|EP?)[\s.\-]*"
+        r"(?P<start>\d{1,4})(?:-(?P<end>\d{1,4}))?" + _END
+    ),
+    # Fansub style: "Title S2 - 05", "Title 2nd Season - 05"
+    re.compile(
+        _START + r"(?:S|Season[\s.]*)?(?P<season>\d{1,2})(?:(?<=S\d)|(?<=S\d\d)|"
+        r"(?<=Season\d)|(?<=Season[\s.]\d)|(?<=Season[\s.]\d\d)|(?:st|nd|rd|th)[\s.]*Season)"
+        r"[\s.]+-[\s.]*(?P<start>\d{1,4})(?:-(?P<end>\d{1,4}))?" + _END
+    ),
 )
-_SINGLE_RE = re.compile(r"(?i)(?:^|[\s_.-])S(?P<season>\d{1,2})\s*E(?P<episode>\d{1,4})\b")
+# Only an episode number: "Title - 05", "Title EP05", "Title Episode 5"
+_LOOSE_EPISODE_RE = re.compile(
+    _START + r"(?P<prefix>-[\s.]*|E(?=\d)|EP[\s.]*|Episode[\s.]*)(?P<start>\d{1,4})"
+    r"(?:(?:[-–]|\s*~\s*)(?:EP?)?(?P<end>\d{1,4}))?" + _END
+)
 _SEASON_RE = re.compile(
-    r"(?i)(?:^|[\s_.-])S(\d{1,2})\b|\bSeason\s*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)\s*Season\b"
+    _START + r"(?:S(\d{1,2})|Season[\s.]*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)[\s.]*Season)(?!\w)"
 )
-
-_ANIME_RANGE_RE = re.compile(
-    r"(?i)(?:^|[\s_.-])(?:-\s*|(?:E|EP|Episode)\.?\s*)(?P<start>\d{1,4})\s*(?:-|–|~|\+|to)\s*(?:E|EP|Episode)?(?P<end>\d{1,4})\b"
+_MULTI_SEASON_RE = re.compile(
+    _START + r"(?:S\d{1,2}[\s.]*-[\s.]*S\d{1,2}|S\d{1,2}-\d{1,2}|"
+    r"Seasons?[\s.]*\d{1,2}[\s.]*(?:-|to)[\s.]*\d{1,2})(?!\w)"
 )
-_ANIME_SINGLE_RE = re.compile(
-    r"(?i)(?:^|[\s_.-])(?P<prefix>-\s*|(?:E|EP|Episode)\.?\s*)(?P<episode>\d{1,4})(?=\s*v\d+)?(?=[\s_.\-\]\)]|$)"
-)
+_FANSUB_RE = re.compile(r"^\s*\[(?![^\]]*[@.])[^\]]+\]")
 
 _YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_DATE_RE = re.compile(
+    r"(?<!\d)(?:(?:19|20)\d{2}[\s.\-](?:0[1-9]|1[0-2])[\s.\-](?:0[1-9]|[12]\d|3[01])|"
+    r"(?:0?[1-9]|[12]\d|3[01])[\s.\-](?:0?[1-9]|1[0-2])[\s.\-](?:19|20)\d{2})(?!\d)"
+)
+_SAMPLE_RE = re.compile(r"(?i)(?:^|(?<=[\s.\-\[(]))sample(?=$|[\s.\-\])])")
+# Files that belong to a title but are not the title itself.
+_EXTRA_RE = re.compile(
+    r"(?i)\b(?:trailers?|teaser|featurettes?|nc(?:op|ed)\d*|creditless|extras|bonus|"
+    r"behind[\s.]the[\s.]scenes|deleted[\s.]scenes?|(?:cd|disc)[\s.]?\d)\b"
+)
+_HALF_RE = re.compile(r"(?i)\b(?:part|pt)[\s.]?\d{1,2}\b")
 
 _QUALITY_RE = re.compile(r"(?i)(?<!\d)(480p|540p|576p|720p|1080p|1440p|2160p|4320p|4k)(?!\w)")
-_CODEC_RE = re.compile(r"(?i)(?<!\w)(x264|x265|h264|h265|hevc|av1|vp9|vp8)(?!\w)")
+_CODEC_RE = re.compile(r"(?i)(?<!\w)(x264|x265|h\.?264|h\.?265|hevc|av1|vp9|vp8)(?!\w)")
+_SOURCE_RE = re.compile(
+    r"(?i)(?<!\w)(web[-. ]?dl|web[-. ]?rip|web(?=[\s.]+(?:[xh]\.?26[45]|\d{3,4}p))|blu-?ray|bd-?rip|"
+    r"br-?rip|hd-?rip|dvd-?rip|hdtv-?rip|hdtv|remux)(?!\w)"
+)
 
 OTT_ALIASES = {
     "amzn": "AMZN",
@@ -190,7 +224,16 @@ OTT_ALIASES = {
     "zee5": "ZEE5",
 }
 
+_OTT_RE = re.compile(rf"(?i)(?<!\w)({'|'.join(OTT_ALIASES)})(?!\w)")
+_TECH_RE = re.compile(
+    rf"(?i)(?:(?<!\w)(?:{'|'.join(OTT_ALIASES)})[\s.\-]+)?"
+    rf"(?:{_QUALITY_RE.pattern[4:]}|{_CODEC_RE.pattern[4:]}|{_SOURCE_RE.pattern[4:]}|"
+    r"(?<!\w)(?:10bit|8bit|uhd|hdr\d*|dovi|repack)(?!\w))"
+)
+
 VIDEO_CODEC_MAP = {
+    "x264": "x264",
+    "x265": "x265",
     "h264": "x264",
     "avc1": "x264",
     "hevc": "x265",
@@ -260,6 +303,13 @@ LANGUAGE_NAME_MAP = {
     "punjabi": "Punjabi",
 }
 
+_LANGUAGE_RE = re.compile(
+    rf"(?i)(?<!\w)({'|'.join(k for k in LANGUAGE_NAME_MAP if len(k) > 2)})(?!\w)"
+)
+_TRAILING_LANGUAGES_RE = re.compile(
+    rf"(?i)(?:[\s.\-\[(]+(?:{'|'.join(k for k in LANGUAGE_NAME_MAP if len(k) > 3)}))+[\s.\])]*$"
+)
+
 
 def split_media_filename(filename: str) -> tuple[str, str, str]:
     """Return (logical_stem, extension, split_suffix)."""
@@ -285,13 +335,16 @@ def split_media_filename(filename: str) -> tuple[str, str, str]:
 def normalize_video_codec(codec_name: str | None) -> str | None:
     if not codec_name:
         return None
-    value = codec_name.strip().lower()
+    value = codec_name.strip().lower().replace(".", "")
     return VIDEO_CODEC_MAP.get(value, value.upper())
 
 
-def quality_from_height(height: int | None) -> str | None:
+def quality_from_size(width: int | None, height: int | None) -> str | None:
     if not height:
         return None
+    # A 1280x536 film is 720p, not 540p: cropped bars only lower the height.
+    long_side, short_side = max(width or 0, height), min(width or height, height)
+    height = max(short_side, long_side * 9 // 16)
     if height <= 480:
         return "480p"
     if height <= 540:
@@ -320,8 +373,13 @@ def normalize_language(lang_code: str | None) -> str | None:
     return LANGUAGE_NAME_MAP.get(code, code.capitalize())
 
 
+# Release names use dots as spaces, so "Catch.Me.If" or "Time.in.Hollywood" must
+# not be read as domains: a site needs "www." or a space after its suffix.
 _SITE_TAGS_RE = re.compile(
-    r"(?i)\b(?:www\.)?[\w-]+\.(?:com|net|org|xyz|me|in|to|co|cc|info|tv|link|app|online|site|club|work|icu|top|vip|pro|party|fun|cam|lol|sbs|ws|is|download|store|page|click|live|ms|ai)\b|\b(?:vegamovies|1xbet|9xmovies|yts|rarbg|psa|bolly4u|desiremovies|hdhub4u|mkvking|katmoviehd|worldfree4u|filmyzilla|skymovieshd|uwatchfree|moviesmod)\b"
+    r"(?i)https?://\S+|\b(?:t|telegram)\.me[/ ]\S+|@\w+|"
+    r"\bwww\.[\w-]+(?:\.co(?=\.\w{2}\W))?\.[a-z]{2,8}\b|"
+    r"(?<![\w.])[\w-]+\.(?:com|net|org|xyz|me|in|to|co|cc|info|tv|link|app|online|site|club|work|icu|top|vip|pro|party|fun|cam|lol|sbs|ws|is|download|store|page|click|live|ms|ai)(?=[\s\])])|"
+    r"^\W*(?:vegamovies|1xbet|9xmovies|yts|rarbg|psa|bolly4u|desiremovies|hdhub4u|mkvking|katmoviehd|worldfree4u|filmyzilla|skymovieshd|uwatchfree|moviesmod)\b"
 )
 
 
@@ -384,219 +442,145 @@ def extract_hdr_format(stem: str) -> str | None:
     return None
 
 
-def clean_candidate_title(stem: str) -> str:
-    value = stem
-    value = re.sub(r"https?://\S+", " ", value, flags=re.I)
-    value = _SITE_TAGS_RE.sub(" ", value)
-    value = re.sub(r"\[[^\]]*\]", " ", value)
-    value = re.sub(r"\([^)]*\)", " ", value)
+def clean_candidate_title(text: str) -> str:
+    text = re.sub(r"\[[^\]]*\]|【[^】]*】", " ", text)
+    text = re.sub(r"[\[\](){}【】.\s]+", " ", text)
+    return text.strip(" -–_")
 
-    value = re.sub(
-        r"(?i)\bS\d{1,2}\s*E\d{1,4}\s*(?:-|–|~|\+|&|,|to|and)\s*E?\d{1,4}\b",
-        " ",
-        value,
-    )
-    value = re.sub(r"(?i)\bS\d{1,2}\s*E\d{1,4}\b", " ", value)
-    value = re.sub(r"(?i)\bS\d{1,2}\b", " ", value)
-    value = re.sub(r"(?i)\bSeason\s*\d{1,2}\b", " ", value)
 
-    value = _QUALITY_RE.sub(" ", value)
-    value = _CODEC_RE.sub(" ", value)
-    value = re.sub(
-        r"(?i)(?:\b|_)(?:dv[-. ]*(?:hdr10\+|hdr10p|hdr)|hdr10\+|hdr10p|hdr\d*|sdr|dovi|dolbyvision|\bdv\b)(?=[^a-zA-Z0-9]|$)",
-        " ",
-        value,
-    )
-    value = re.sub(
-        r"(?i)\b(?:web[- ]?dl|web[- ]?rip|webrip|bluray|brrip|hdr\d*|10bit|8bit|remux|repack|esubs?|engsubs?|multi(?:audio|sub)?|combined)\b",
-        " ",
-        value,
-    )
+def _find_year(stem: str, tech_start: int) -> re.Match | None:
+    """Release year: the last plausible year with a title in front of it."""
+    limit = datetime.now().year + 1
+    years = [
+        m
+        for m in _YEAR_RE.finditer(stem)
+        if int(m.group(0)) <= limit and clean_candidate_title(stem[: m.start()])
+    ]
+    before = [m for m in years if m.start() < tech_start]
+    bracketed = [m for m in before if stem[m.start() - 1] in "(["]
+    if bracketed or before:
+        return (bracketed or before)[-1]
+    return years[0] if years else None
 
-    for alias in OTT_ALIASES.keys():
-        value = re.sub(rf"(?i)\b{alias}\b", " ", value)
 
-    value = re.sub(r"(?i)\b(?:ds\d*k?|uhd|4k|2k|hd)\b", " ", value)
-    value = re.sub(
-        r"(?i)\b(?:ddp|dd\+|dd|aac|ac3|eac3|flac|dts|truehd|atmos|mp3)(?:\s*\d\.\d)?\b",
-        " ",
-        value,
-    )
-    value = re.sub(r"\b\d\.\d\b", " ", value)
-    value = re.sub(
-        r"(?i)\b(?:hindi|english|tamil|telugu|malayalam|kannada|marathi|bengali|punjabi|japanese|korean|spanish|french|german|chinese|italian|russian)\b",
-        " ",
-        value,
-    )
-
-    value = value.replace("_", " ")
-    value = re.sub(r"([a-z])([A-Z])", r"\1 \2", value)
-    value = re.sub(r"\.+", " ", value)
-    value = re.sub(r"\s+", " ", value)
-    return value.strip(" .-_-")  # noqa: B005
+def _find_loose_episode(stem: str) -> re.Match | None:
+    limit = datetime.now().year + 1
+    found = [m for m in _LOOSE_EPISODE_RE.finditer(stem) if not 1900 <= int(m["start"]) <= limit]
+    # "EP05" is a clearer marker than "- 05".
+    return min(found, key=lambda m: m["prefix"].startswith("-"), default=None)
 
 
 def parse_smart_filename(filename: str) -> SmartFilenameContext:
     logical_stem, extension, split_suffix = split_media_filename(filename)
+    stem = _SITE_TAGS_RE.sub(" ", logical_stem.replace("_", " "))
 
-    range_match = _RANGE_RE.search(logical_stem)
-    single_match = _SINGLE_RE.search(logical_stem)
-    season_match = _SEASON_RE.search(logical_stem)
+    tech = _TECH_RE.search(stem)
+    tech_start = tech.start() if tech else len(stem)
+    year_match = _find_year(stem, tech_start)
 
-    anime_range_match = (
-        _ANIME_RANGE_RE.search(logical_stem) if not range_match and not single_match else None
+    marker = next((m for rx in _EXPLICIT_EPISODE_RES if (m := rx.search(stem))), None)
+    explicit = marker is not None
+    is_anime = bool(
+        re.search(
+            r"(?i)\[(?:subsplease|erai-raws|horriblesubs|judas|subdesu|golumpa|asw|puyasubs|yamekii|anime|crunchyroll)\]",
+            stem,
+        )
     )
-    anime_single_match = None
-    if not range_match and not single_match and not anime_range_match:
-        candidates = []
-        for m in _ANIME_SINGLE_RE.finditer(logical_stem):
-            ep_str = m.group("episode")
-            ep_val = int(ep_str)
-            has_prefix = bool(m.group("prefix"))
-            prefix_str = (m.group("prefix") or "").lower()
+    if not marker and (marker := _find_loose_episode(stem)):
+        after = stem[marker.end() :].lstrip(" .-")
+        fansub = _FANSUB_RE.match(stem) and (
+            not after or after[0] in "[(" or _QUALITY_RE.match(after)
+        )
+        is_anime = is_anime or bool(fansub)
+        # "Mission - 300 (2010)" is a movie, "[Group] Title - 05 (2020)" is not.
+        if not is_anime and year_match and year_match.start() > marker.start():
+            marker = None
 
-            if (
-                (1900 <= ep_val <= 2099)
-                and not has_prefix
-                and len(ep_str) == 4
-                and not ep_str.startswith("0")
-            ):
-                continue
-
-            after_text = logical_stem[m.end() :].lstrip().lower()
-            if after_text.startswith("p"):
-                continue
-
-            if not has_prefix and ep_str in {
-                "480",
-                "540",
-                "576",
-                "720",
-                "1080",
-                "1440",
-                "2160",
-                "4320",
-            }:
-                continue
-
-            priority = 1.0
-            if "e" in prefix_str or "ep" in prefix_str or "episode" in prefix_str:
-                priority = 3.0
-            elif "-" in prefix_str:
-                priority = 2.0
-            elif len(ep_str) >= 3 or ep_str.startswith("0"):
-                priority = 1.5
-
-            candidates.append((priority, m.start(), m))
-
-        if candidates:
-            candidates.sort(key=lambda x: (-x[0], x[1]))
-            anime_single_match = candidates[0][2]
-
-    season = None
-    episode_start = None
-    episode_end = None
-
-    if range_match:
-        media_type = SmartMediaType.EPISODE_RANGE
-        season = int(range_match.group("season"))
-        episode_start = int(range_match.group("start"))
-        episode_end = int(range_match.group("end"))
-        marker = range_match
-    elif single_match:
+    season = episode_start = episode_end = None
+    needs_match = False
+    searchable = True
+    if marker:
         media_type = SmartMediaType.SINGLE_EPISODE
-        season = int(single_match.group("season"))
-        episode_start = int(single_match.group("episode"))
-        marker = single_match
-    elif anime_range_match:
-        media_type = SmartMediaType.EPISODE_RANGE
-        season = 1
-        if season_match:
-            with suppress(Exception):
-                season = int(next(g for g in season_match.groups() if g is not None))
-        episode_start = int(anime_range_match.group("start"))
-        episode_end = int(anime_range_match.group("end"))
-        marker = anime_range_match
-    elif anime_single_match:
-        media_type = SmartMediaType.SINGLE_EPISODE
-        season = 1
-        if season_match:
-            with suppress(Exception):
-                season = int(next(g for g in season_match.groups() if g is not None))
-        episode_start = int(anime_single_match.group("episode"))
-        marker = anime_single_match
-    elif season_match:
+        season = int(marker["season"]) if explicit else 1
+        episode_start = int(marker["start"])
+        if marker["end"] and 0 < int(marker["end"]) - episode_start < 200:
+            media_type = SmartMediaType.EPISODE_RANGE
+            episode_end = int(marker["end"])
+        needs_match = not (explicit or is_anime)
+    elif marker := _SEASON_RE.search(stem):
         media_type = SmartMediaType.SEASON_PACK
-        season = int(next(g for g in season_match.groups() if g is not None))
-        marker = season_match
+        season = int(next(g for g in marker.groups() if g))
+        explicit = True
+        needs_match = not (tech or re.search(r"(?i)\bcomplete\b", stem))
+        # "Show 2nd Season 05" is one episode, but not written clearly enough.
+        searchable = not re.match(r"[\s.]*\d+(?!\w)", stem[marker.end() :])
     else:
         media_type = SmartMediaType.MOVIE
-        marker = None
+        searchable = bool(year_match or tech)
 
-    title_source = logical_stem
     if marker:
-        pre_marker = logical_stem[: marker.start()].strip(" .-_-")  # noqa: B005
-        if pre_marker:
-            title_source = pre_marker
+        title_text = stem[: marker.start()]
+        # Only a year in front of the marker is the first-air year.
+        if year_match and year_match.start() >= marker.start():
+            year_match = None
+        if year_match and not re.search(r"\w", stem[year_match.end() : marker.start()]):
+            title_text = stem[: year_match.start()]
+        tail = stem[marker.end() :]
+        release_tags = stem[tech_start:]
     else:
-        year_match = _YEAR_RE.search(logical_stem)
+        title_end = min(tech_start, year_match.start()) if year_match else tech_start
+        title_text = stem[:title_end]
+        tail = release_tags = stem[title_end:]
         if year_match:
-            pre_year = logical_stem[: year_match.start()].strip(" .-_-( ")  # noqa: B005
-            if pre_year:
-                title_source = pre_year
+            needs_match = not tech and bool(re.search(r"\w", stem[year_match.end() :]))
+        else:
+            # Without a year, "Movie Hindi 1080p" would search for "Movie Hindi".
+            shorter = _TRAILING_LANGUAGES_RE.sub("", title_text)
+            if clean_candidate_title(shorter):
+                release_tags = title_text[len(shorter) :] + release_tags
+                title_text = shorter
 
-    year_match = _YEAR_RE.search(logical_stem)
-    year = year_match.group(0) if year_match else None
-
-    title_clean = clean_candidate_title(title_source)
+    if (
+        split_suffix
+        or _SAMPLE_RE.search(stem)
+        or _EXTRA_RE.search(tail)
+        or (media_type == SmartMediaType.MOVIE and _HALF_RE.search(tail))
+        or (not explicit and _DATE_RE.search(stem))
+        or (episode_start is None and _MULTI_SEASON_RE.search(stem))
+    ):
+        # Renaming these would hide what they are or break rejoining the parts.
+        media_type = SmartMediaType.UNKNOWN
 
     quality = None
-    if q := _QUALITY_RE.search(logical_stem):
+    if q := _QUALITY_RE.search(release_tags):
         q_str = q.group(1).lower()
         quality = "2160p" if q_str == "4k" else q_str
-
-    codec = None
-    if c := _CODEC_RE.search(logical_stem):
-        codec = normalize_video_codec(c.group(1))
-
-    esubs = bool(re.search(r"(?i)\b(?:esubs?|eng(?:lish)?subs?)\b", logical_stem))
-
-    ott = None
-    for alias, canonical in OTT_ALIASES.items():
-        if re.search(rf"(?i)\b{alias}\b", logical_stem):
-            ott = canonical
-            break
-
-    audio = None
-    for code, name in LANGUAGE_NAME_MAP.items():
-        if len(code) > 2 and re.search(rf"(?i)\b{code}\b", logical_stem):
-            audio = name
-            break
-
-    _ANIME_TAG_RE = re.compile(
-        r"(?i)\[(?:subsplease|erai-raws|horriblesubs|judas|subdesu|golumpa|asw|puyasubs|yamekii|anime|crunchyroll)\]"
-    )
-    is_anime = bool(_ANIME_TAG_RE.search(filename) or anime_range_match or anime_single_match)
-
-    has_explicit_season = bool(range_match or single_match or season_match)
+    codec = _CODEC_RE.search(release_tags)
+    source = _SOURCE_RE.search(release_tags)
+    ott = _OTT_RE.search(stem[tech_start:])
+    audio = _LANGUAGE_RE.search(release_tags)
 
     return SmartFilenameContext(
         original_filename=filename,
         media_extension=extension,
         split_suffix=split_suffix,
-        title=title_clean,
-        year=year,
+        title=clean_candidate_title(title_text),
+        year=year_match.group(0) if year_match else None,
         season=season,
         episode_start=episode_start,
         episode_end=episode_end,
         media_type=media_type,
         is_anime=is_anime,
-        has_explicit_season=has_explicit_season,
-        ott=ott,
+        has_explicit_season=explicit,
+        needs_match=needs_match,
+        searchable=searchable,
+        release_tags=release_tags,
+        ott=OTT_ALIASES[ott.group(1).lower()] if ott else None,
+        source=source.group(1) if source else None,
         filename_quality=quality,
-        filename_codec=codec,
-        filename_audio=audio,
-        filename_esubs=esubs,
+        filename_codec=normalize_video_codec(codec.group(1)) if codec else None,
+        filename_audio=normalize_language(audio.group(1)) if audio else None,
+        filename_esubs=bool(re.search(r"(?i)\b(?:esubs?|eng(?:lish)?[\s.]?subs?)\b", release_tags)),
     )
 
 
@@ -606,7 +590,12 @@ async def probe_smart_media_metadata(
     streams = await get_streams(file_path) or []
 
     video = next(
-        (s for s in streams if s.get("codec_type") == "video"),
+        (
+            s
+            for s in streams
+            if s.get("codec_type") == "video"
+            and not (s.get("disposition") or {}).get("attached_pic")
+        ),
         None,
     )
 
@@ -664,17 +653,17 @@ async def probe_smart_media_metadata(
                 if normalized:
                     subtitle_languages.append(normalized)
 
-    height = None
+    quality = None
     codec = None
     if video:
-        with suppress(Exception):
-            height = int(video.get("height"))
+        with suppress(TypeError, ValueError):
+            quality = quality_from_size(int(video.get("width") or 0), int(video.get("height")))
         codec = normalize_video_codec(video.get("codec_name"))
 
     english = any(lang.lower() in {"english", "en"} for lang in subtitle_languages)
 
     return SmartMediaMetadata(
-        quality=quality_from_height(height) or ctx.filename_quality,
+        quality=quality or ctx.filename_quality,
         video_codec=codec or ctx.filename_codec,
         audio_language=audio_language or ctx.filename_audio,
         subtitle_languages=tuple(subtitle_languages),
@@ -701,153 +690,53 @@ def shorten_words(title: str, max_chars: int) -> str | None:
         return title
     if max_chars <= 0:
         return None
-
-    words = title.split()
-    result = ""
-    for word in words:
-        candidate = word if not result else f"{result}.{word}"
-        if len(candidate) <= max_chars:
-            result = candidate
-        else:
-            break
-
-    if result:
-        return result
-
+    if title[max_chars] != "." and "." in title[:max_chars]:
+        return title[:max_chars].rpartition(".")[0]
     return title[:max_chars].rstrip(".- ") or None
 
 
 class SmartFilenameBuilder:
+    @staticmethod
+    def _identity(ctx: SmartFilenameContext) -> str:
+        if ctx.season is None:
+            return ""
+        if ctx.episode_start is None:
+            return f"S{ctx.season:02d}"
+        # A bare episode number says nothing about the season; do not invent S01.
+        season = f"S{ctx.season:02d}" if ctx.has_explicit_season else ""
+        end = f"-E{ctx.episode_end:02d}" if ctx.episode_end is not None else ""
+        return f"{season}E{ctx.episode_start:02d}{end}"
+
     def make_parts(
         self,
         ctx: SmartFilenameContext,
         canonical: CanonicalMetadata | None,
         media: SmartMediaMetadata,
     ) -> SmartNameParts | None:
-        if ctx.media_type == SmartMediaType.MOVIE:
-            return self._make_movie_parts(ctx, canonical, media)
-
-        if ctx.media_type == SmartMediaType.SINGLE_EPISODE:
-            return self._make_single_episode_parts(ctx, canonical, media)
-
-        if ctx.media_type == SmartMediaType.EPISODE_RANGE:
-            return self._make_episode_range_parts(ctx, canonical, media)
-
-        if ctx.media_type == SmartMediaType.SEASON_PACK:
-            return self._make_season_pack_parts(ctx, canonical, media)
-
-        return None
-
-    def _technical_fields(self, ctx, media, canonical):
-        quality = media.quality or ctx.filename_quality
-        ott = (canonical.ott if canonical else None) or ctx.ott
-        audio = media.audio_language or ctx.filename_audio
-        codec = ctx.filename_codec or media.video_codec
-        esubs = media.has_english_subtitle or ctx.filename_esubs
-        return quality, ott, audio, codec, esubs
-
-    def _make_movie_parts(self, ctx, canonical, media):
-        title = (canonical.title if canonical else None) or ctx.title
-        year = (canonical.year if canonical else None) or ctx.year
-
-        if not title or not year:
+        if ctx.media_type == SmartMediaType.UNKNOWN or (ctx.needs_match and not canonical):
             return None
-
-        quality, ott, audio, codec, esubs = self._technical_fields(ctx, media, canonical)
-
+        is_movie = ctx.media_type == SmartMediaType.MOVIE
+        title = year = None
+        if canonical:
+            title = canonical.title if is_movie else canonical.series_title or canonical.title
+            year = canonical.year
+        title = title or ctx.title
+        year = year or ctx.year
+        if not clean_component(title) or (is_movie and not year):
+            return None
+        single = ctx.media_type == SmartMediaType.SINGLE_EPISODE
         return SmartNameParts(
             title=title,
-            identity="",
-            year=year,
-            quality=quality,
-            ott=ott,
-            audio=audio,
-            codec=codec,
-            esubs=esubs,
-            extension=ctx.media_extension,
-            split_suffix=ctx.split_suffix,
-        )
-
-    def _make_single_episode_parts(self, ctx, canonical, media):
-        series_title = (
-            canonical.series_title or canonical.title if canonical else None
-        ) or ctx.title
-        episode_title = canonical.episode_title if canonical else None
-
-        if not series_title or ctx.season is None or ctx.episode_start is None:
-            return None
-
-        if ctx.is_anime and not ctx.has_explicit_season:
-            se = f"E{ctx.episode_start}"
-        else:
-            se = f"S{ctx.season:02d}E{ctx.episode_start:02d}"
-
-        quality, ott, audio, codec, esubs = self._technical_fields(ctx, media, canonical)
-
-        return SmartNameParts(
-            title=series_title,
-            identity=se,
-            episode_title=episode_title,
-            quality=quality,
-            ott=ott,
-            audio=audio,
-            codec=codec,
-            esubs=esubs,
-            extension=ctx.media_extension,
-            split_suffix=ctx.split_suffix,
-        )
-
-    def _make_episode_range_parts(self, ctx, canonical, media):
-        series_title = (
-            canonical.series_title or canonical.title if canonical else None
-        ) or ctx.title
-
-        if (
-            not series_title
-            or ctx.season is None
-            or ctx.episode_start is None
-            or ctx.episode_end is None
-        ):
-            return None
-
-        if ctx.is_anime and not ctx.has_explicit_season:
-            season_range = f"E{ctx.episode_start}-E{ctx.episode_end}"
-        else:
-            season_range = f"S{ctx.season:02d}E{ctx.episode_start:02d}-E{ctx.episode_end:02d}"
-
-        quality, ott, audio, codec, esubs = self._technical_fields(ctx, media, canonical)
-
-        return SmartNameParts(
-            title=series_title,
-            identity=season_range,
-            quality=quality,
-            ott=ott,
-            audio=audio,
-            codec=codec,
-            esubs=esubs,
-            extension=ctx.media_extension,
-            split_suffix=ctx.split_suffix,
-        )
-
-    def _make_season_pack_parts(self, ctx, canonical, media):
-        series_title = (
-            canonical.series_title or canonical.title if canonical else None
-        ) or ctx.title
-
-        if not series_title or ctx.season is None:
-            return None
-
-        season_str = f"S{ctx.season:02d}"
-        quality, ott, audio, codec, esubs = self._technical_fields(ctx, media, canonical)
-
-        return SmartNameParts(
-            title=series_title,
-            identity=season_str,
-            quality=quality,
-            ott=ott,
-            audio=audio,
-            codec=codec,
-            esubs=esubs,
+            identity="" if is_movie else self._identity(ctx),
+            year=year if is_movie else None,
+            episode_title=canonical.episode_title if canonical and single else None,
+            quality=media.quality or ctx.filename_quality,
+            # The release's own tag beats the network the show aired on.
+            ott=ctx.ott or (canonical.ott if canonical else None),
+            source=ctx.source,
+            audio=media.audio_language or ctx.filename_audio,
+            codec=ctx.filename_codec or media.video_codec,
+            esubs=media.has_english_subtitle or ctx.filename_esubs,
             extension=ctx.media_extension,
             split_suffix=ctx.split_suffix,
         )
@@ -870,9 +759,8 @@ class SmartFilenameBuilder:
         )
         year = str((canonical.year if canonical else None) or ctx.year or "") or None
 
-        stem_source, ext, split_suffix = split_media_filename(original_filename)
-        stem_clean = _SITE_TAGS_RE.sub(" ", stem_source)
-        stem_clean = re.sub(r"https?://\S+", " ", stem_clean, flags=re.I)
+        _, ext, split_suffix = split_media_filename(original_filename)
+        tags = ctx.release_tags
 
         tech_pattern = re.compile(
             r"(?i)\b("
@@ -880,7 +768,7 @@ class SmartFilenameBuilder:
             r"hevc|h\.?265|h\.?264|x265|x264|avc1?|av1|vp9|vp8|"
             r"10bit|8bit|hdr\d*|hdr10p|hdr10\+|sdr|dovi|dolbyvision|\bdv\b|open\s*matte|remastered|60fps|ds\d*k?|uhd|remux|imax|"
             r"unrated|extended|uncut|untouched|directors\s*cut|theatrical\s*cut|upscaled|"
-            r"web[- ]?dl|web[- ]?rip|bluray|brrip|hdrip|dvdrip|hdtvrip|hdtv|tv-dl|predvd|s-print|hdts|pre-hd|"
+            r"tv-dl|predvd|s-print|hdts|pre-hd|"
             r"amzn|amazon|nf|netflix|cr|crunchyroll|sm|shemaroo|hs|hotstar|hstar|mxp|crav|snxt|zee5|jc|jiocinema|it|itunes|atv|apple\s*tv|dsnp|disney\+?|hmax|hulu|pcok|peacock|sonyliv|bms|"
             r"ddp\d*\.?\d*|dd\+?\d*\.?\d*|ac3\d*\.?\d*|aac\d*\.?\d*|dts(?:-hd)?(?:\s*ma)?|truehd|opus|flac|mp3|"
             r"hindi|english|tamil|telugu|malayalam|kannada|marathi|bengali|punjabi|japanese|korean|spanish|french|german|chinese|italian|russian|"
@@ -888,33 +776,18 @@ class SmartFilenameBuilder:
             r")\b"
         )
 
-        sources = []
+        sources = [m.group(1) for m in _SOURCE_RE.finditer(tags)]
         encoders = []
         codecs = []
         bit_depth = None
-        hdr = extract_hdr_format(stem_clean)
+        hdr = extract_hdr_format(tags)
         flags = []
         explicit_audio_label = None
 
-        for m in tech_pattern.finditer(stem_clean):
+        for m in tech_pattern.finditer(tags):
             tok = m.group(0).strip(" ._-")
             tok_l = tok.lower()
-            if tok_l in {
-                "web-dl",
-                "webdl",
-                "web-rip",
-                "webrip",
-                "bluray",
-                "bdrip",
-                "brrip",
-                "hdrip",
-                "dvdrip",
-                "hdtv",
-                "hdtvrip",
-                "remux",
-            }:
-                sources.append(tok)
-            elif tok_l in {"x265", "x264"}:
+            if tok_l in {"x265", "x264"}:
                 encoders.append(tok)
             elif tok_l in {
                 "hevc",
@@ -966,8 +839,6 @@ class SmartFilenameBuilder:
         if not codecs and media.video_codec:
             codecs.append(media.video_codec)
         quality_val = media.quality or ctx.filename_quality
-        if not quality_val:
-            quality_val = "1080p" if "1080p" in stem_clean.lower() else None
 
         if explicit_audio_label:
             audio_sum = explicit_audio_label
@@ -976,20 +847,20 @@ class SmartFilenameBuilder:
         elif media.audio_count == 2:
             audio_sum = "DualAudio"
         elif media.audio_count == 1:
-            audio_sum = media.audio_language or ctx.filename_audio or "English"
+            audio_sum = media.audio_language or ctx.filename_audio or ""
         else:
             audio_sum = ctx.filename_audio or ""
 
         if media.subtitle_count >= 2:
             sub_sum = "MSub"
-        elif media.subtitle_count == 1 or media.has_english_subtitle or ctx.filename_esubs:
+        elif media.has_english_subtitle or ctx.filename_esubs:
             sub_sum = "ESub"
+        elif media.subtitle_count == 1:
+            sub_sum = "Sub" if media.subtitle_languages else "ESub"
         else:
             sub_sum = ""
 
-        ott_val = (
-            (canonical.ott if canonical else None) or ctx.ott or (parts.ott if parts else None)
-        )
+        ott_val = ctx.ott or (canonical.ott if canonical else None)
 
         return MetadataSnapshot(
             original_filename=original_filename,
@@ -1001,6 +872,7 @@ class SmartFilenameBuilder:
             episode_title=ep_title or None,
             media_type=ctx.media_type,
             is_anime=ctx.is_anime,
+            identity=self._identity(ctx),
             quality=quality_val,
             source_tokens=tuple(dict.fromkeys(sources)),
             encoder_tokens=tuple(dict.fromkeys(encoders)),
@@ -1034,26 +906,8 @@ class SmartFilenameBuilder:
         if snapshot.title:
             values.append(clean_component(snapshot.title))
 
-        if snapshot.media_type in (
-            SmartMediaType.SINGLE_EPISODE,
-            SmartMediaType.EPISODE_RANGE,
-            SmartMediaType.SEASON_PACK,
-        ):
-            if snapshot.season is not None:
-                if snapshot.episode_start is not None and snapshot.episode_end is not None:
-                    if snapshot.is_anime:
-                        values.append(f"E{snapshot.episode_start}-E{snapshot.episode_end}")
-                    else:
-                        values.append(
-                            f"S{snapshot.season:02d}E{snapshot.episode_start:02d}-E{snapshot.episode_end:02d}"
-                        )
-                elif snapshot.episode_start is not None:
-                    if snapshot.is_anime:
-                        values.append(f"E{snapshot.episode_start}")
-                    else:
-                        values.append(f"S{snapshot.season:02d}E{snapshot.episode_start:02d}")
-                else:
-                    values.append(f"S{snapshot.season:02d}")
+        if snapshot.identity:
+            values.append(snapshot.identity)
 
         if snapshot.year and snapshot.media_type == SmartMediaType.MOVIE:
             values.append(clean_component(snapshot.year))
@@ -1093,7 +947,9 @@ class SmartFilenameBuilder:
                 final_values.append(v)
 
         stem = ".".join(final_values)
-        res = f"{clean_prefix}{stem}{clean_suffix}{snapshot.extension}{snapshot.split_suffix}"
+        res = apply_split_suffix(
+            f"{clean_prefix}{stem}{clean_suffix}{snapshot.extension}", snapshot.split_suffix
+        )
         CaptionValidator.validate(res, snapshot, is_v1=False)
         return res
 
@@ -1110,26 +966,8 @@ class SmartFilenameBuilder:
         if snapshot.title:
             values.append(clean_component(snapshot.title))
 
-        if snapshot.media_type in (
-            SmartMediaType.SINGLE_EPISODE,
-            SmartMediaType.EPISODE_RANGE,
-            SmartMediaType.SEASON_PACK,
-        ):
-            if snapshot.season is not None:
-                if snapshot.episode_start is not None and snapshot.episode_end is not None:
-                    if snapshot.is_anime:
-                        values.append(f"E{snapshot.episode_start}-E{snapshot.episode_end}")
-                    else:
-                        values.append(
-                            f"S{snapshot.season:02d}E{snapshot.episode_start:02d}-E{snapshot.episode_end:02d}"
-                        )
-                elif snapshot.episode_start is not None:
-                    if snapshot.is_anime:
-                        values.append(f"E{snapshot.episode_start}")
-                    else:
-                        values.append(f"S{snapshot.season:02d}E{snapshot.episode_start:02d}")
-                else:
-                    values.append(f"S{snapshot.season:02d}")
+        if snapshot.identity:
+            values.append(snapshot.identity)
 
         if snapshot.year and snapshot.media_type == SmartMediaType.MOVIE:
             values.append(clean_component(snapshot.year))
@@ -1179,48 +1017,11 @@ class SmartFilenameBuilder:
                 final_values.append(v)
 
         stem = ".".join(final_values)
-        res = f"{clean_prefix}{stem}{clean_suffix}{snapshot.extension}{snapshot.split_suffix}"
+        res = apply_split_suffix(
+            f"{clean_prefix}{stem}{clean_suffix}{snapshot.extension}", snapshot.split_suffix
+        )
         CaptionValidator.validate(res, snapshot, is_v1=True)
         return res
-
-    def make_smart_caption(
-        self,
-        original_filename: str,
-        ctx: SmartFilenameContext,
-        canonical: CanonicalMetadata | None,
-        media: SmartMediaMetadata,
-        prefix: str = "",
-        suffix: str = "",
-        version: str = "v2",
-    ) -> str:
-        snapshot = self.build_snapshot(original_filename, ctx, canonical, media)
-        if version.lower() in {"v1", "smartcaptionv1"}:
-            return self.render_v1(snapshot, prefix=prefix, suffix=suffix)
-        return self.render_v2(snapshot, prefix=prefix, suffix=suffix)
-
-    def make_smart_caption_v1(
-        self,
-        original_filename: str,
-        ctx: SmartFilenameContext,
-        canonical: CanonicalMetadata | None,
-        media: SmartMediaMetadata,
-        prefix: str = "",
-        suffix: str = "",
-    ) -> str:
-        snapshot = self.build_snapshot(original_filename, ctx, canonical, media)
-        return self.render_v1(snapshot, prefix=prefix, suffix=suffix)
-
-    def make_smart_caption_v2(
-        self,
-        original_filename: str,
-        ctx: SmartFilenameContext,
-        canonical: CanonicalMetadata | None,
-        media: SmartMediaMetadata,
-        prefix: str = "",
-        suffix: str = "",
-    ) -> str:
-        snapshot = self.build_snapshot(original_filename, ctx, canonical, media)
-        return self.render_v2(snapshot, prefix=prefix, suffix=suffix)
 
 
 class CaptionValidator:
@@ -1270,6 +1071,7 @@ TV_REDUCTION_ORDER = (
     "esubs",
     "ott",
     "audio",
+    "source",
     "codec",
 )
 
@@ -1277,6 +1079,7 @@ MOVIE_REDUCTION_ORDER = (
     "esubs",
     "ott",
     "audio",
+    "source",
     "codec",
 )
 
@@ -1289,13 +1092,12 @@ class SmartNameFitter:
         prefix: str = "",
         suffix: str = "",
     ) -> str | None:
+        """File name that leaves room for the affixes the uploader adds."""
         clean_prefix = re.sub(r"<.*?>", "", prefix or "").replace(r"\s", " ")
         clean_suffix = re.sub(r"<.*?>", "", suffix or "").replace(r"\s", " ")
 
         affix_overhead = len(clean_prefix) + len(clean_suffix)
-        max_target_length = 60 - affix_overhead
-        if max_target_length <= 0:
-            return None
+        max_length = 60 - affix_overhead
 
         def render():
             title_c = clean_component(parts.title)
@@ -1310,6 +1112,8 @@ class SmartNameFitter:
                 values.append(clean_component(parts.quality))
             if parts.ott:
                 values.append(clean_component(parts.ott))
+            if parts.source:
+                values.append(clean_component(parts.source))
             if parts.audio:
                 values.append(clean_component(parts.audio))
             if parts.codec:
@@ -1318,10 +1122,10 @@ class SmartNameFitter:
                 values.append("ESubs")
 
             base = ".".join(v for v in values if v)
-            return f"{clean_prefix}{base}{clean_suffix}{parts.extension}{parts.split_suffix}"
+            return f"{base}{parts.extension}{parts.split_suffix}"
 
         candidate = render()
-        if len(candidate) <= 60:
+        if len(candidate) <= max_length:
             return candidate
 
         reduction_order = (
@@ -1335,7 +1139,7 @@ class SmartNameFitter:
                 setattr(parts, field, None)
 
             candidate = render()
-            if len(candidate) <= 60:
+            if len(candidate) <= max_length:
                 return candidate
 
         fixed_parts = []
@@ -1350,15 +1154,15 @@ class SmartNameFitter:
             fixed_str = f".{fixed_str}"
 
         non_title_overhead = len(
-            f"{clean_prefix}{fixed_str}{clean_suffix}{parts.extension}{parts.split_suffix}"
+            f"{fixed_str}{parts.extension}{parts.split_suffix}"
         )
-        title_budget = 60 - non_title_overhead
+        title_budget = max_length - non_title_overhead
 
         shortened = shorten_words(parts.title, title_budget)
         if shortened:
             parts.title = shortened
             candidate = render()
-            if len(candidate) <= 60:
+            if len(candidate) <= max_length:
                 return candidate
 
         return None
@@ -1397,8 +1201,8 @@ class SmartAutoRename:
             return file_path, meta
 
         ctx = parse_smart_filename(filename)
-        if ctx.media_type == SmartMediaType.UNKNOWN:
-            LOGGER.info(f"Smart Autorename skipped (unknown media type): {filename}")
+        if ctx.media_type == SmartMediaType.UNKNOWN or not (ctx.searchable or media_id):
+            LOGGER.info(f"Smart Autorename skipped (no clear movie or episode name): {filename}")
             return file_path, meta
 
         media = await probe_smart_media_metadata(file_path, ctx)
@@ -1411,7 +1215,13 @@ class SmartAutoRename:
                 season=ctx.season,
                 episode=ctx.episode_start,
             )
-        if not canonical:
+            if canonical and canonical.series_title and ctx.media_type == SmartMediaType.MOVIE:
+                LOGGER.info(f"Smart Autorename skipped (no episode number): {filename}")
+                return file_path, meta
+            if canonical and not canonical.series_title:
+                ctx.media_type = SmartMediaType.MOVIE
+                ctx.season = ctx.episode_start = ctx.episode_end = None
+        if not canonical and ctx.title and ctx.searchable:
             if (
                 ctx.media_type in (SmartMediaType.SINGLE_EPISODE, SmartMediaType.EPISODE_RANGE)
                 and ctx.season is not None
@@ -1424,7 +1234,7 @@ class SmartAutoRename:
                     year=ctx.year,
                     is_anime=ctx.is_anime,
                 )
-            elif ctx.title:
+            else:
                 canonical = await self.resolver.resolve_title(
                     title=ctx.title,
                     year=ctx.year,
@@ -1432,7 +1242,15 @@ class SmartAutoRename:
                     is_anime=ctx.is_anime,
                 )
 
-        if canonical and canonical.season is not None and canonical.episode is not None:
+        # An absolute number ("One Piece - 1085") becomes the provider's SxxExx;
+        # a season written in the name is never overridden.
+        if (
+            canonical
+            and not ctx.has_explicit_season
+            and ctx.episode_start is not None
+            and canonical.season is not None
+            and canonical.episode is not None
+        ):
             if (
                 ctx.media_type == SmartMediaType.EPISODE_RANGE
                 and ctx.episode_end is not None
@@ -1490,16 +1308,14 @@ class SmartAutoRename:
         )
 
         if not new_name:
-            raise SmartRenameLengthError(
-                "Cannot perform Smart Autorename: the required filename exceeds Telegram's 60-character limit."
-            )
+            LOGGER.warning(f"Smart Autorename skipped (affixes leave no room): {filename}")
+            return file_path, meta
 
         new_path = ospath.join(ospath.dirname(file_path), new_name)
         if new_path != file_path:
             if await aiopath.exists(new_path):
-                if file_path != new_path:
-                    raise SmartRenameError(f"Target already exists: {new_path}")
-                return new_path, meta
+                LOGGER.warning(f"Smart Autorename skipped ({new_name} already exists): {filename}")
+                return file_path, {}
 
             LOGGER.info(f"Smart Autorename: {filename} -> {new_name}")
             await rename(file_path, new_path)
@@ -1559,60 +1375,47 @@ async def resolve_listener_media_id(listener, up_path: str) -> None:
         LOGGER.warning(f"Media ID resolution failed for '{listener.media_id}': {exc}")
 
 
-async def apply_listener_smart_autorename(listener, up_path: str, prefix: str, suffix: str):
-    """Rename a leech file or folder tree in place.
+async def apply_listener_smart_autorename(
+    listener, up_path: str, prefix: str, suffix: str
+) -> str:
+    """Rename a leech file or folder tree in place and return its path.
 
-    Returns (up_path, error); error is set only when the task must stop.
+    A file that cannot be renamed keeps its name; it never stops the task.
     """
     from .bot_utils import sync_to_async
 
-    media_id = listener.media_id or None
-    try:
-        smart_renamer = SmartAutoRename()
-        if await aiopath.isfile(up_path):
-            orig_name = ospath.basename(up_path)
-            up_path, smart_meta = await smart_renamer.rename_get_meta(
-                up_path, prefix=prefix, suffix=suffix, media_id=media_id
+    renamer = SmartAutoRename()
+    is_file = await aiopath.isfile(up_path)
+    if is_file:
+        paths = [up_path]
+    else:
+        tree = await sync_to_async(list, os_walk(up_path))
+        paths = [ospath.join(root, name) for root, _, files in tree for name in sorted(files)]
+    orig_names = listener.file_details.setdefault("orig_filenames", {})
+    metadata = listener.file_details.setdefault("smart_metadata", {})
+    for path in paths:
+        if listener.is_cancelled:
+            break
+        old_name = ospath.basename(path)
+        try:
+            new_path, meta = await renamer.rename_get_meta(
+                path, prefix=prefix, suffix=suffix, media_id=listener.media_id or None
             )
-            if ospath.basename(up_path) != orig_name:
-                listener.file_details["orig_filename"] = orig_name
-                listener.file_details.setdefault("orig_filenames", {})[ospath.basename(up_path)] = (
-                    orig_name
-                )
-            if smart_meta:
-                listener.file_details.setdefault("smart_metadata", {})[ospath.basename(up_path)] = (
-                    smart_meta
-                )
-            listener.name = ospath.basename(up_path)
-        elif await aiopath.isdir(up_path):
-            orig_dict = listener.file_details.setdefault("orig_filenames", {})
-            meta_dict = listener.file_details.setdefault("smart_metadata", {})
-            for root, _, files in await sync_to_async(list, os_walk(up_path)):
-                for file_ in files:
-                    try:
-                        new_file_path, smart_meta = await smart_renamer.rename_get_meta(
-                            ospath.join(root, file_),
-                            prefix=prefix,
-                            suffix=suffix,
-                            media_id=media_id,
-                        )
-                        new_file_name = ospath.basename(new_file_path)
-                        if new_file_name != file_:
-                            orig_dict[new_file_name] = file_
-                        if smart_meta:
-                            meta_dict[new_file_name] = smart_meta
-                    except Exception as exc:
-                        LOGGER.warning(f"Smart Autorename skipped for {file_}: {exc}")
-    except SmartRenameLengthError as exc:
-        return up_path, str(exc)
-    except SmartRenameMetadataError as exc:
-        LOGGER.warning(f"Smart Autorename skipped: {exc}")
-    except Exception as exc:
-        LOGGER.error(f"Smart Autorename failed: {exc}", exc_info=True)
-    return up_path, None
+        except Exception as exc:
+            LOGGER.warning(f"Smart Autorename skipped for {old_name}: {exc}")
+            continue
+        new_name = ospath.basename(new_path)
+        if new_name != old_name:
+            orig_names[new_name] = old_name
+        if meta:
+            metadata[new_name] = meta
+        if is_file:
+            up_path = new_path
+            listener.name = new_name
+    return up_path
 
 
-def _apply_split_suffix(caption: str, s_suf: str) -> str:
+def apply_split_suffix(caption: str, s_suf: str) -> str:
     if not s_suf or caption.endswith(s_suf):
         return caption
     if s_suf.startswith(".part") and re.search(
@@ -1626,84 +1429,31 @@ def _apply_split_suffix(caption: str, s_suf: str) -> str:
     return f"{caption}{s_suf}"
 
 
-def smart_caption_context(
-    file_details: dict, pre_file_: str, smart_enabled: bool, prefix: str = "", suffix: str = ""
-) -> dict:
+def smart_caption_context(file_details: dict, name: str) -> dict:
     """Caption fields for an uploaded file, including split parts of renamed files."""
-    orig_filenames = file_details.get("orig_filenames", {})
-    orig_filename = orig_filenames.get(pre_file_) or file_details.get("orig_filename")
-
     # A split chunk (.mkv.001 or .part003.mkv) inherits its parent file's data.
-    _, _, pre_s_suf = split_media_filename(pre_file_)
-    base_candidate = ""
-    if pre_s_suf:
-        if pre_s_suf.startswith(".part") and pre_file_.endswith(pre_s_suf):
-            base_candidate = pre_file_[: -len(pre_s_suf)]
-            _stem_cand, _ext_cand, _ = split_media_filename(base_candidate)
-            if _ext_cand and _stem_cand.endswith(_ext_cand):
-                base_candidate = f"{_stem_cand}{_ext_cand}"
-            if not ospath.splitext(base_candidate)[1]:
-                _, ext_part = ospath.splitext(pre_s_suf)
-                if ext_part:
-                    base_candidate = f"{base_candidate}{ext_part}"
-        elif pre_file_.endswith(pre_s_suf):
-            base_candidate = pre_file_[: -len(pre_s_suf)]
+    _, _, split_suffix = split_media_filename(name)
+    parent = name
+    if split_suffix:
+        parent = name[: -len(split_suffix)]
+        if split_suffix.lower().startswith(".part") and not re.search(
+            rf"(?i){_MEDIA_EXT_PATTERN}$", parent
+        ):
+            parent += ospath.splitext(split_suffix)[1]
 
-    all_meta = file_details.get("smart_metadata", {})
-    smart_meta = (
-        all_meta.get(pre_file_) or (all_meta.get(base_candidate) if base_candidate else None) or {}
-    )
-    display_orig = (
-        orig_filename
-        or (orig_filenames.get(base_candidate) if base_candidate else None)
-        or file_details.get("orig_filename")
-        or pre_file_
-    )
-
-    if not smart_meta and (smart_enabled or orig_filename or base_candidate):
-        try:
-            ctx = parse_smart_filename(display_orig)
-            builder = SmartFilenameBuilder()
-            snapshot = builder.build_snapshot(display_orig, ctx, None, SmartMediaMetadata())
-            v1_fallback = builder.render_v1(snapshot, prefix=prefix, suffix=suffix)
-            v2_fallback = builder.render_v2(snapshot, prefix=prefix, suffix=suffix)
-            smart_meta = {
-                "show_name": snapshot.title or "",
-                "season": f"{snapshot.season:02d}" if snapshot.season is not None else "",
-                "episode": f"{snapshot.episode_start:02d}"
-                if snapshot.episode_start is not None
-                else "",
-                "title": snapshot.episode_title or "",
-                "year": str(snapshot.year or ""),
-                "source": snapshot.ott
-                or (snapshot.source_tokens[0] if snapshot.source_tokens else ""),
-                "codec": ", ".join(snapshot.codec_tokens) if snapshot.codec_tokens else "",
-                "encoder": ", ".join(snapshot.encoder_tokens) if snapshot.encoder_tokens else "",
-                "quality": snapshot.quality or "",
-                "bit_depth": snapshot.bit_depth or "",
-                "hdr": snapshot.hdr or "",
-                "audio_summary": snapshot.audio_summary or "",
-                "subtitle": snapshot.subtitle_summary or "",
-                "split_suffix": snapshot.split_suffix or "",
-                "smartcaption": v2_fallback or display_orig,
-                "smartcaptionv1": v1_fallback or display_orig,
-                "smartcaptionv2": v2_fallback or display_orig,
-            }
-        except Exception:
-            smart_meta = {}
-
+    originals = file_details.get("orig_filenames", {})
+    display_orig = originals.get(name) or originals.get(parent) or name
+    metadata = file_details.get("smart_metadata", {})
+    smart_meta = metadata.get(name) or metadata.get(parent) or {}
     smartcaption = smart_meta.get("smartcaption") or display_orig
-    smartcaption_v1 = smart_meta.get("smartcaptionv1") or smartcaption
-    smartcaption_v2 = smart_meta.get("smartcaptionv2") or smartcaption
-    if pre_s_suf:
-        smartcaption = _apply_split_suffix(smartcaption, pre_s_suf)
-        smartcaption_v1 = _apply_split_suffix(smartcaption_v1, pre_s_suf)
-        smartcaption_v2 = _apply_split_suffix(smartcaption_v2, pre_s_suf)
     return {
-        "orig_filename": orig_filename,
         "display_orig": display_orig,
         "smart_meta": smart_meta,
-        "smartcaption": smartcaption,
-        "smartcaptionv1": smartcaption_v1,
-        "smartcaptionv2": smartcaption_v2,
+        "smartcaption": apply_split_suffix(smartcaption, split_suffix),
+        "smartcaptionv1": apply_split_suffix(
+            smart_meta.get("smartcaptionv1") or smartcaption, split_suffix
+        ),
+        "smartcaptionv2": apply_split_suffix(
+            smart_meta.get("smartcaptionv2") or smartcaption, split_suffix
+        ),
     }

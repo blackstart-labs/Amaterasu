@@ -71,7 +71,7 @@ async def _graphql(query, variables):
 
 
 async def fetch_anime(**variables):
-    key = ("anime", variables.get("id"), variables.get("search"))
+    key = ("anime", *sorted(variables.items()))
     hit = _cached(key)
     if hit is not None:
         return hit

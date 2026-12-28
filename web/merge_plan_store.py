@@ -275,7 +275,7 @@ def replace_source_files(plan_id, source_id, files, position=1, ready=False):
         return None
 
 
-def sync_final_files(plan_id, files):
+def sync_final_files(plan_id, files, sources_without_video=0):
     if not _is_safe_id(plan_id):
         return None
     grouped = {}
@@ -306,7 +306,7 @@ def sync_final_files(plan_id, files):
                 data is None
                 or data.get("locked")
                 or not data.get("enumeration_complete")
-                or len(grouped) != int(data.get("expected_sources", 1))
+                or len(grouped) + sources_without_video != int(data.get("expected_sources", 1))
             ):
                 return None
             old_items = data.get("items", [])

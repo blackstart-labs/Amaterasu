@@ -10,11 +10,13 @@ _ASS_HEADERS = {
     "kerning": "Kerning", "ycbcr matrix": "YCbCr Matrix", "language": "Language",
     "collisions": "Collisions",
 }
+_SRT_TIMING = re.compile(
+    r"^[ \t]*(\d+:\d+:\d+(?:[,. ]\d+)?)[ \t]*-+>[ \t]*(\d+:\d+:\d+(?:[,. ]\d+)?)([^\n]*)$", re.M)
 
 
 def _seconds(clock):
     hours, minutes, seconds = clock.strip().replace(",", ".").split(":")
-    return Decimal(hours) * 3600 + Decimal(minutes) * 60 + Decimal(seconds)
+    return Decimal(hours) * 3600 + Decimal(minutes) * 60 + Decimal(seconds.replace(" ", "."))
 
 
 def _clock(value, ass=False):
@@ -27,22 +29,63 @@ def _clock(value, ass=False):
             else f"{hours:02}:{minutes:02}:{seconds:02},{fraction:03}")
 
 
+def _srt_events(text):
+    """Split on timing lines, so blank lines inside a caption do not end it."""
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    matches = list(_SRT_TIMING.finditer(text))
+    if not matches and text.strip():
+        raise ValueError("An SRT subtitle contains no readable events.")
+    events = []
+    for number, match in enumerate(matches, 1):
+        last = number == len(matches)
+        lines = text[match.end() + 1:None if last else matches[number].start()].split("\n")
+        while lines and not lines[-1].strip():
+            lines.pop()
+        # The number above the next timing line is its index, not caption text.
+        if not last and lines and lines[-1].strip().isdigit() and (
+            len(lines) == 1 or not lines[-2].strip() or int(lines[-1]) == number + 1
+        ):
+            lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        events.append((_seconds(match[1]), _seconds(match[2]), match[3], "\n".join(lines)))
+    return events
+
+
+def _srt_text(events):
+    return "\n\n".join(
+        f"{index}\n{_clock(start)} --> {_clock(end)}{suffix}\n{text}"
+        for index, (start, end, suffix, text) in enumerate(events, 1)
+    ) + "\n"
+
+
+def repair_srt(text):
+    """Rewrite a loose .srt file, leaving out captions no player can show."""
+    events = [
+        (start, end, suffix, re.sub(r"\n[ \t]*(?=\n)", "", body).strip("\n"))
+        for start, end, suffix, body in _srt_events(text) if end > start and body.strip()
+    ]
+    if not events:
+        raise ValueError("it contains no subtitles")
+    return _srt_text(events)
+
+
+def clip_document(document, end):
+    """Stop captions from running into the next video. Returns whether any changed."""
+    first, last = (0, 1) if document["codec"] == "subrip" else ("Start", "End")
+    kept = [event for event in document["events"] if event[first] < end]
+    if not kept or (len(kept) == len(document["events"]) and all(event[last] <= end for event in kept)):
+        return False
+    if document["codec"] == "subrip":
+        document["events"] = [(start, min(stop, end), *rest) for start, stop, *rest in kept]
+    else:
+        document["events"] = [dict(event, End=min(event["End"], end)) for event in kept]
+    return True
+
+
 def read_document(text, codec):
     if codec == "subrip":
-        events = []
-        for block in re.split(r"\n\s*\n", text.lstrip("\ufeff").strip().replace("\r\n", "\n")):
-            lines = block.splitlines()
-            if not lines:
-                continue
-            if lines[0].strip().isdigit():
-                lines.pop(0)
-            if not lines:
-                raise ValueError("An SRT subtitle contains an incomplete event.")
-            match = re.fullmatch(r"\s*(\d+:\d+:\d+[, .]\d+)\s*-->\s*(\d+:\d+:\d+[, .]\d+)(.*)", lines[0])
-            if not match:
-                raise ValueError("An SRT subtitle contains an unreadable event.")
-            events.append((_seconds(match[1]), _seconds(match[2]), match[3], "\n".join(lines[1:])))
-        return {"codec": codec, "key": (), "events": events}
+        return {"codec": codec, "key": (), "events": _srt_events(text)}
 
     sections = {}
     section = None
@@ -52,14 +95,14 @@ def read_document(text, codec):
             sections.setdefault(section, [])
         elif section and line.strip() and not line.lstrip().startswith(";"):
             sections[section].append(line)
-    if set(sections) - {"[script info]", "[v4+ styles]", "[events]",
-                       "[aegisub project garbage]", "[aegisub extradata]"}:
+    # Editors add their own sections; only these two change what is drawn.
+    if {"[fonts]", "[graphics]"} & set(sections):
         raise ValueError("This ASS script has additional sections that require independent tracks.")
     settings = {}
     for line in sections.get("[script info]", []):
         key, separator, value = line.partition(":")
         if not separator:
-            raise ValueError("An ASS subtitle contains unreadable script settings.")
+            continue
         settings[key.strip().casefold()] = value.strip()
     style_format = []
     styles = []
@@ -95,10 +138,105 @@ def read_document(text, codec):
     rendering.setdefault("wrapstyle", "0")
     rendering.setdefault("kerning", "no")
     rendering.setdefault("collisions", "Normal")
+    rendering.setdefault("scaledborderandshadow", "no")
+    rendering = {key: value.casefold() for key, value in rendering.items()}
     identity = tuple(sorted(rendering.items()))
     return {"codec": codec, "key": (identity, tuple(sorted(style_format)), tuple(sorted(event_format))),
             "settings": settings, "style_format": style_format, "styles": styles,
             "event_format": event_format, "events": events}
+
+
+def _play_resolution(rendering):
+    """PlayRes with the defaults renderers use when a script leaves it out."""
+    width, height = (int(float(rendering.get(key) or 0)) for key in ("playresx", "playresy"))
+    if width <= 0 and height <= 0:
+        return 384, 288
+    if width <= 0:
+        width = 1280 if height == 1024 else height * 4 // 3
+    if height <= 0:
+        height = 1024 if width == 1280 else width * 3 // 4
+    return width, height
+
+
+def _number(value):
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _scale_overrides(block, x, y):
+    def coordinates(match):
+        values = match[2].split(",")
+        if match[1] in {"clip", "iclip"} and len(values) != 4:
+            *scale, drawing = values
+            axis = iter(range(len(drawing)))
+            points = re.sub(r"-?\d+(?:\.\d+)?",
+                            lambda point: _number(float(point[0]) * (y if next(axis) % 2 else x)), drawing)
+            return f"\\{match[1]}({','.join([*scale, points])})"
+        count = 4 if match[1] in {"move", "clip", "iclip"} else 2
+        scaled = [_number(float(value) * (y if index % 2 else x)) if index < count else value
+                  for index, value in enumerate(values)]
+        return f"\\{match[1]}({','.join(scaled)})"
+
+    block = re.sub(r"\\(pos|move|org|i?clip)\s*\(([^)]*)\)", coordinates, block)
+    # A signed \fs is relative to the current size and must stay as written.
+    block = re.sub(r"\\fs(\d+(?:\.\d+)?)", lambda match: "\\fs" + _number(float(match[1]) * y), block)
+    # shortcut: outlines take the vertical scale, so a 4:3 script on a 16:9 one gets a hair thinner sides.
+    return re.sub(
+        r"\\(fsp|[xy]?bord|[xy]?shad|pbo)(-?\d+(?:\.\d+)?)",
+        lambda match: f"\\{match[1]}{_number(float(match[2]) * (x if match[1] in {'fsp', 'xbord', 'xshad'} else y))}", block)
+
+
+def conform_document(document, base):
+    """Rescale an ASS script to another script's resolution, or None if it would look different."""
+    if document["key"] == base["key"]:
+        return document
+    if document["codec"] != base["codec"] or document["key"][1:] != base["key"][1:]:
+        return None
+    own, target = dict(document["key"][0]), dict(base["key"][0])
+    if any(own.get(key) != target.get(key) for key in (
+        "scaledborderandshadow", "kerning", "collisions", "timer", "layoutresx", "layoutresy",
+    )):
+        return None
+    (own_x, own_y), (new_x, new_y) = _play_resolution(own), _play_resolution(target)
+    x, y = new_x / own_x, new_y / own_y
+    if abs(x - y) > 0.01 * y and any(re.search(r"\\p[1-9]", event["Text"]) for event in document["events"]):
+        return None
+
+    def margins(item):
+        return {key: str(max(1, round(int(item[key]) * scale))) if int(item[key] or 0) > 0 else item[key]
+                for key, scale in (("MarginL", x), ("MarginR", x), ("MarginV", y)) if key in item}
+
+    try:
+        styles = [
+            dict(style, **margins(style), **{
+                key: _number(float(style[key]) * scale)
+                for key, scale in (("Fontsize", y), ("Spacing", x), ("Outline", y), ("Shadow", y)) if key in style
+            }) for style in document["styles"]
+        ]
+        events = []
+        for event in document["events"]:
+            drawing = 0
+            parts = []
+            for part in re.split(r"(\{[^}]*\})", event["Text"]):
+                if part.startswith("{"):
+                    for match in re.finditer(r"\\p(\d+)", part):
+                        drawing = int(match[1])
+                    part = _scale_overrides(part, x, y)
+                elif drawing:
+                    part = re.sub(r"-?\d+(?:\.\d+)?", lambda match: _number(float(match[0]) * y), part)
+                parts.append(part)
+            text = "".join(parts)
+            if own["wrapstyle"] != target["wrapstyle"] and "\\q" not in text:
+                text = f"{{\\q{own['wrapstyle']}}}{text}"
+            events.append(dict(event, **margins(event), Text=text))
+    except ValueError:
+        return None
+    return dict(document, key=base["key"], styles=styles, events=events)
+
+
+def _style_lookup(names, name):
+    """Exact name first, then ignoring case, as subtitle renderers do."""
+    return names.get(name) or next(
+        (value for key, value in names.items() if key.casefold() == name.casefold()), None)
 
 
 def join_documents(documents):
@@ -107,24 +245,21 @@ def join_documents(documents):
         raise ValueError("Subtitle formats or ASS rendering settings differ.")
     if codec == "subrip":
         events = sorted((event for doc in documents for event in doc["events"]), key=lambda event: event[0])
-        return "\n\n".join(
-            f"{index}\n{_clock(start)} --> {_clock(end)}{suffix}\n{text}"
-            for index, (start, end, suffix, text) in enumerate(events, 1)
-        ) + "\n"
+        return _srt_text(events)
 
     styles = []
     events = []
     for index, doc in enumerate(documents, 1):
-        names = {style["Name"].casefold(): f"Part{index}_{style['Name']}" for style in doc["styles"]}
-        if len(names) != len(doc["styles"]):
-            raise ValueError("An ASS subtitle contains duplicate style names.")
-        styles.extend(dict(style, Name=names[style["Name"].casefold()]) for style in doc["styles"])
+        # Renderers use the last definition of a repeated style name.
+        unique = {style["Name"]: style for style in doc["styles"]}
+        if not unique:
+            raise ValueError("An ASS subtitle defines no styles.")
+        names = {name: f"Part{index}_{name}" for name in unique}
+        fallback = names.get("Default") or next(iter(names.values()))
+        styles.extend(dict(style, Name=names[name]) for name, style in unique.items())
         for original in doc["events"]:
             event = original.copy()
-            source_style = event["Style"].removeprefix("*").casefold()
-            if source_style not in names:
-                raise ValueError("An ASS dialogue refers to a missing style.")
-            event["Style"] = names[source_style]
+            event["Style"] = _style_lookup(names, event["Style"].removeprefix("*")) or fallback
             # Named resets inside override blocks must follow the renamed style.
             event["Text"] = re.sub(
                 r"\{[^}]*\}",
@@ -148,10 +283,8 @@ def join_documents(documents):
 
 def _rename_resets(block, names):
     def rename(match):
-        name = match[1].casefold()
-        if name not in names:
-            raise ValueError("An ASS override refers to a missing style.")
-        return "\\r" + names[name]
+        # An unknown name resets to the line's own style.
+        return "\\r" + (_style_lookup(names, match[1].strip()) or "")
     return re.sub(r"\\r([^\\}]+)", rename, block)
 
 

@@ -55,8 +55,8 @@ RUN python3 -m venv --system-site-packages /amaterasuvenv
 RUN /amaterasuvenv/bin/pip install --no-cache-dir uv
 
 # Install python dependencies using uv
-COPY requirements.txt .
-RUN /amaterasuvenv/bin/uv pip install --python /amaterasuvenv/bin/python --no-cache-dir -r requirements.txt \
+COPY requirements.txt requirements.lock ./
+RUN /amaterasuvenv/bin/uv pip install --python /amaterasuvenv/bin/python --no-cache-dir -r requirements.txt -c requirements.lock \
     && /amaterasuvenv/bin/python -c "from importlib.metadata import version; import pyrogram, warpcrypto; from pyrogram.crypto import aes; assert pyrogram.__version__ == '3.1.8', pyrogram.__version__; assert version('warpcrypto') == '2.1.0', version('warpcrypto'); assert getattr(aes, 'warpcrypto', None) is warpcrypto, 'WarpCrypto is not WZGram active crypto backend'; print('Verified WZGram 3.1.8 with active WarpCrypto 2.1.0 backend')"
 
 # Copy all the project files

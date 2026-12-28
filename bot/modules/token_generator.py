@@ -2,6 +2,8 @@
 
 from urllib.parse import urlencode
 
+from pyrogram.enums import ChatType
+
 from web.security import make_signed_token
 
 from ..core.config_manager import Config
@@ -14,6 +16,10 @@ from ..helper.telegram_helper.message_utils import send_message
 
 @new_task
 async def token_generator(_, message):
+    # Anyone who opens the link can download this user's token.
+    if message.chat.type != ChatType.PRIVATE:
+        await send_message(message, "Run /tokengen in your private chat with the bot.")
+        return
     user = message.from_user
     if user is None:
         await send_message(message, "Run /tokengen from a Telegram user account.")

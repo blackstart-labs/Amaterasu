@@ -34,7 +34,6 @@ from .help_messages import (
     YT_HELP_DICT,
 )
 from .http_client import get_client
-from .secrets import PIN_SALT as _PIN_SALT
 from .secrets import SERVICE_PWD_SALT as _SERVICE_PWD_SALT
 from .telegraph_helper import telegraph
 
@@ -89,12 +88,6 @@ def get_aria2_retry_options(url, error, completed=0, headers=None):
     return options
 
 
-# Salts are now loaded from env vars or .amaterasu_secrets file (per-deployment).
-# See bot/helper/ext_utils/secrets.py for migration / rotation instructions.
-_PIN_LEN = 4
-_PIN_RATE_LIMIT = 5
-_PIN_RATE_WINDOW = 60
-
 _cached_secret_bytes = None
 
 
@@ -134,34 +127,6 @@ def _resolve_bot_id():
     token = token.strip()
     return (token.split(":", 1)[0] or "0").strip()
 
-
-def derive_pin(gid, bot_id):
-    if not gid:
-        return None
-    if not bot_id:
-        bot_id = "0"
-    sig = hmac_new(
-        _PIN_SALT,
-        f"{gid}|{bot_id}".encode("utf-8"),
-        sha256,
-    ).hexdigest()
-    digits = "".join(c for c in sig if c.isdigit())[:_PIN_LEN]
-    if len(digits) < _PIN_LEN:
-        digits = (digits + sig).ljust(_PIN_LEN, "0")[:_PIN_LEN]
-    return digits
-
-
-def verify_pin(gid, pin, bot_id):
-    if not gid or not pin:
-        return False
-    if not pin.isdigit() or len(pin) != _PIN_LEN:
-        return False
-    expected = derive_pin(gid, bot_id)
-    if not expected:
-        return False
-    return hmac_new(_PIN_SALT, expected.encode(), sha256).hexdigest() == hmac_new(
-        _PIN_SALT, pin.encode(), sha256
-    ).hexdigest()
 
 COMMAND_USAGE = {}
 
@@ -703,7 +668,7 @@ class GitInfo:
             url = (await cmd_exec(["git", "remote", "get-url", "origin"]))[0]
             if url.startswith("https://") and "@" in url:
                 url = "https://" + url.split("@", 1)[1]
-            self._repo_url = url.rstrip(".git")
+            self._repo_url = url.removesuffix(".git")
         except Exception:
             self._repo_url = ""
         try:

@@ -206,3 +206,53 @@ test('a failed decoder script download can be retried', async () => {
   await retry;
   assert.equal(adapter.readyState, 4);
 });
+
+test('merged playback keeps one timeline across a part boundary', async () => {
+  const player = readFileSync(resolve(__dirname, '../web/static/js/player.js'), 'utf8');
+  let Merged;
+  class Media extends EventTarget {
+    constructor() {
+      super();
+      Object.assign(this, { style: {}, dataset: {}, readyState: 0, paused: true, ended: false, currentTime: 0, volume: 1 });
+    }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+  }
+  const context = vm.createContext({
+    Event, HTMLElement: EventTarget, window: {},
+    customElements: { get: () => undefined, define: (_, type) => { Merged = type; } },
+    document: { createElement: () => new Media(), readyState: 'loading', addEventListener() {} },
+  });
+  vm.runInContext(`${player.slice(0, player.indexOf('function initAmaterasuPlayer'))}\ndefineMergedVideo();`, context);
+  const video = new Merged();
+  video.setParts([
+    { src: 'a', start: 0, span: 10, trim: 0 },
+    { src: 'b', start: 10, span: 7, trim: 3 },
+    { src: 'c', start: 17, span: 5, trim: 0 },
+  ], 22);
+  const seen = [];
+  ['pause', 'ended'].forEach((type) => video.addEventListener(type, () => seen.push(type)));
+  await video.play();
+
+  // The first part runs slightly longer than Telegram said, then ends.
+  video.live.currentTime = 10.6;
+  assert.equal(video.currentTime, 10);
+  Object.assign(video.live, { paused: true, ended: true });
+  video.live.dispatchEvent(new Event('pause'));
+  video.live.dispatchEvent(new Event('ended'));
+  assert.deepEqual(seen, []);
+  assert.equal(video.live.src, 'b');
+  assert.equal(video.paused, false);
+  assert.equal(video.currentTime, 10); // before its metadata has loaded
+
+  video.currentTime = 19;
+  assert.equal(video.live.src, 'c');
+  assert.equal(video.currentTime, 19);
+
+  video.pause();
+  video.currentTime = 12;
+  assert.equal(video.live.currentTime, 5);
+  video.live.dispatchEvent(new Event('error'));
+  assert.equal(video.live.src, 'c');
+  assert.equal(video.paused, true);
+});

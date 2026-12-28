@@ -200,6 +200,8 @@ def test_revoked_oauth_token_fails_during_preflight(
     token_path = tmp_path / "user-token.pickle"
     with token_path.open("wb") as token_file:
         dump(_RevokedCredentials(), token_file)
+    # Fake classes: the real loader only accepts Google credentials.
+    monkeypatch.setattr(helper, "load_google_credentials", load)
     monkeypatch.setattr(helper, "Request", lambda: object())
 
     with pytest.raises(
@@ -218,6 +220,8 @@ def test_preflight_persists_successfully_refreshed_oauth_token(
     token_path = tmp_path / "user-token.pickle"
     with token_path.open("wb") as token_file:
         dump(_RefreshableCredentials(), token_file)
+    # Fake classes: the real loader only accepts Google credentials.
+    monkeypatch.setattr(helper, "load_google_credentials", load)
     monkeypatch.setattr(helper, "Request", lambda: object())
 
     helper.validate_gdrive_oauth_token(str(token_path))

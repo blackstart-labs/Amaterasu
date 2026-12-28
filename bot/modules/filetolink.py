@@ -1,4 +1,4 @@
-from asyncio import sleep
+from asyncio import Semaphore, gather, sleep
 from contextlib import suppress
 from datetime import datetime
 from html import escape
@@ -13,7 +13,6 @@ from urllib.parse import quote
 from pyrogram import ContinuePropagation
 from pyrogram.enums import ButtonStyle
 from pyrogram.errors import FloodWait
-from pyrogram.types import ReplyParameters
 
 from bot import LOGGER
 from bot.core.config_manager import Config
@@ -41,10 +40,12 @@ from bot.helper.ext_utils.stream_links import (
 from bot.helper.telegram_helper.filters import CustomFilters
 from bot.helper.telegram_helper.message_utils import (
     delete_links,
+    delete_message,
     edit_message,
     get_tg_link_message,
     send_message,
 )
+from bot.helper.telegram_helper.tg_copy import FLOOD_ERRORS, call_with_flood_retry
 from web.security import make_route_token, verify_route_token
 # Phase 2.12 — import canonical media helpers from tg_utils (deduplication)
 from bot.helper.telegram_helper.tg_utils import (
@@ -181,8 +182,6 @@ def build_filetolink_status(
     transfer_cards = []
     for index, transfer in enumerate(transfers, start=1):
         name = str(transfer.get("name") or "Unknown file")
-        if len(name) > 70:
-            name = f"{name[:67]}..."
         total = _safe_count(transfer.get("total"))
         processed = _safe_count(transfer.get("bytes_sent"))
         progress = min(max(_safe_number(transfer.get("progress")), 0), 100)
@@ -348,6 +347,13 @@ async def _fresh_link(chat_id, message_id):
     return token
 
 
+async def _drop_keyboard(copied):
+    # Every edit counts towards the flood limit, so only when there is one.
+    if getattr(copied, "reply_markup", None):
+        with suppress(Exception):
+            await copied.edit_reply_markup(reply_markup=None)
+
+
 async def copy_to_bin(message):
     bin_channel = Config.effective_bin_channel()
 
@@ -357,8 +363,7 @@ async def copy_to_bin(message):
             reply_markup=None,
             **kwargs,
         )
-        with suppress(Exception):
-            await copied.edit_reply_markup(reply_markup=None)
+        await _drop_keyboard(copied)
         return copied
 
     try:
@@ -382,6 +387,22 @@ async def copy_to_bin(message):
         return None
 
 
+async def _log_stored(copied, user, medias):
+    file_ids = "\n   ".join(
+        str(getattr(media, "file_unique_id", "Unknown")) for media in medias
+    )
+    sent = await send_message(
+        copied,
+        "<b>✦ FILETOLINK LOGGER</b>\n"
+        f"╭─ <b>Requested</b> : {get_user_mention(user)}\n"
+        f"├─ <b>User ID</b> : <code>{user.id}</code>\n"
+        f"╰─ <b>File ID</b> : <code>{file_ids}</code>",
+        block=False,
+    )
+    if isinstance(sent, str):
+        LOGGER.error(f"Failed to reply to copied message in BIN_CHANNEL: {sent}")
+
+
 async def prepare_stored_media(message, expires_at=None):
     from bot.helper.ext_utils.go_bridge import publish_go_metadata
 
@@ -393,27 +414,7 @@ async def prepare_stored_media(message, expires_at=None):
             raise RuntimeError("Failed to store media in BIN_CHANNEL.")
         media = get_media(copied) or media
         
-        user = message.from_user or message.sender_chat
-        user_mention = get_user_mention(user)
-            
-        user_id = user.id
-        file_id = getattr(media, "file_unique_id", "Unknown")
-        
-        reply_text = (
-            f"<b>✦ FILETOLINK LOGGER</b>\n<code>"
-            f"┌─ {'Requested':<10}: </code>{user_mention}<code>\n"
-            f"├─ {'User ID':<10}: {user_id}\n"
-            f"└─ {'File ID':<10}: {file_id}</code>"
-        )
-        
-        try:
-            await copied.reply(
-                reply_text,
-                reply_parameters=ReplyParameters(message_id=copied.id),
-            )
-        except Exception as e:
-            LOGGER.error(f"Failed to reply to copied message in BIN_CHANNEL: {e}")
-            
+        await _log_stored(copied, message.from_user or message.sender_chat, [media])
         await publish_go_metadata(
             getattr(copied, "_client", None), bin_channel, copied.id, media,
             get_filename(copied, media), expires_at=expires_at,
@@ -424,6 +425,84 @@ async def prepare_stored_media(message, expires_at=None):
         get_filename(message, media), expires_at=expires_at,
     )
     return message.chat.id, message.id, media
+
+
+def _unique_id(message):
+    return getattr(get_media(message), "file_unique_id", None)
+
+
+async def _copy_many_to_bin(messages):
+    """Copy messages of one chat in a single request, keeping their order."""
+    first = messages[0]
+    copies = []
+    try:
+        copies = await call_with_flood_retry(
+            first._client.forward_messages,
+            _max_wait=_MAX_BATCH_WAIT,
+            chat_id=Config.effective_bin_channel(),
+            from_chat_id=first.chat.id,
+            message_ids=[message.id for message in messages],
+            hide_sender_name=True,
+            disable_notification=True,
+        )
+    except FLOOD_ERRORS:
+        raise
+    except Exception as e:
+        LOGGER.warning(f"FileToLink batch copy failed, copying one by one: {e}")
+
+    # Telegram leaves out what it cannot copy, so positions alone may be wrong.
+    by_media = {}
+    for copied in copies:
+        by_media.setdefault(_unique_id(copied), []).append(copied)
+    stored = []
+    for message in messages:
+        matches = by_media.get(_unique_id(message))
+        if matches:
+            copied = matches.pop(0)
+            await _drop_keyboard(copied)
+        else:
+            copied = await copy_to_bin(message)
+        stored.append(copied)
+    return stored
+
+
+async def prepare_stored_batch(messages, requester, expires_at=None):
+    """prepare_stored_media for many: a few requests instead of three per file.
+
+    Returns one (chat_id, message_id, media) per message, None where it failed.
+    """
+    from bot.helper.ext_utils.go_bridge import publish_go_metadata
+
+    bin_channel = Config.effective_bin_channel()
+    stored = list(messages)
+    if bin_channel:
+        groups = {}
+        for index, message in enumerate(messages):
+            groups.setdefault((id(message._client), message.chat.id), []).append(index)
+        for indexes in groups.values():
+            for start in range(0, len(indexes), _TELEGRAM_BATCH):
+                part = indexes[start : start + _TELEGRAM_BATCH]
+                copies = await _copy_many_to_bin([messages[i] for i in part])
+                for index, copied in zip(part, copies, strict=True):
+                    stored[index] = copied
+        done = [copied for copied in stored if copied]
+        if done:
+            await _log_stored(
+                done[0], requester, [get_media(copied) for copied in done]
+            )
+
+    async def publish(message, kept):
+        if not kept:
+            return None
+        media = get_media(kept) or get_media(message)
+        chat_id = bin_channel or kept.chat.id
+        await publish_go_metadata(
+            getattr(kept, "_client", None), chat_id, kept.id, media,
+            get_filename(kept, media), expires_at=expires_at,
+        )
+        return chat_id, kept.id, media
+
+    return await gather(*map(publish, messages, stored))
 
 
 def build_caption(
@@ -517,6 +596,12 @@ async def link_command_handler(client, message):
         await send_filetolink_status(message)
         return
 
+    # Old links must stay revocable while new ones are switched off.
+    extras = parse_stream_args(_without_batch(input_list[1:]))
+    if extras["delete"]:
+        await _delete_link(message, extras)
+        return
+
     if Config.DISABLE_STREAM:
         await send_message(message, STREAM_OFF)
         return
@@ -525,10 +610,6 @@ async def link_command_handler(client, message):
         await send_message(message, "BASE_URL is not configured in the bot settings.")
         return
 
-    extras = parse_stream_args(_without_batch(input_list[1:]))
-    if extras["delete"]:
-        await _delete_link(message, extras)
-        return
     if uses_extras(extras):
         await _extras_links(client, message, extras)
         return
@@ -547,68 +628,17 @@ async def link_command_handler(client, message):
         return
         
     if batch_count > 1:
-        start_msg_id = message.reply_to_message.id
-        chat_id = message.chat.id
-        status_msg = await send_message(message, f"<i>◷ Starting batch processing of {batch_count} files...</i>")
-        
-        processed = 0
-        failed = 0
-        playlist_items = []
-        
-        for msg_id in range(start_msg_id, start_msg_id + batch_count):
-            try:
-                msg = await client.get_messages(chat_id, msg_id)
-                if not msg or msg.empty or not get_media(msg):
-                    failed += 1
-                    continue
-                    
-                media = get_media(msg)
-                filename = get_filename(msg, media)
-                t_chat_id, t_message_id, stored_media = await prepare_stored_media(msg)
-                secure_hash = await _fresh_link(t_chat_id, t_message_id)
-                playlist_items.append(
-                    {"token": secure_hash, "name": filename}
-                )
-                    
-                markup, stream_link, download_link = await generate_link_markup(t_chat_id, t_message_id, filename, secure_hash)
-                
-                readable_size = get_readable_file_size(getattr(media, "file_size", 0) or 0)
-                caption = build_caption(
-                    f"BATCH FILE {processed + 1}",
-                    filename,
-                    readable_size,
-                    stream_link,
-                    download_link,
-                )
-                await send_message(message, caption, markup)
-                processed += 1
-            except Exception as e:
-                LOGGER.error(f"Failed to process batch message {msg_id}: {e}")
-                failed += 1
-                
-        playlist_url = await create_filetolink_playlist(
-            f"FileToLink batch ({processed} files)",
-            playlist_items,
-        )
-        playlist_markup = None
-        if playlist_url:
-            buttons = ButtonMaker()
-            buttons.url_button(
-                "▶️ OPEN PLAYLIST",
-                playlist_url,
-                style=ButtonStyle.PRIMARY,
-            )
-            playlist_markup = buttons.build_menu(1)
-        await edit_message(
-            status_msg,
-            f"<b>✦ BATCH COMPLETED</b>\n\n"
-            f"<code>┌─ {'Processed':<9} : {processed}\n"
-            f"└─ {'Failed':<9} : {failed}</code>",
-            playlist_markup,
-        )
+        await _extras_links(client, message, extras, batch_count)
     else:
         await process_media_message(client, message, message.reply_to_message)
 
+
+# Most message ids one Telegram request takes.
+_TELEGRAM_BATCH = 100
+# A longer flood wait is reported to the user instead of slept out.
+_MAX_BATCH_WAIT = 300
+# Telegram ignores formatting past 100 entities; one file uses eight.
+_LINKS_PER_MESSAGE = 10
 
 STREAM_OFF = (
     "<b>✦ STREAMING IS DISABLED</b>\n"
@@ -665,39 +695,58 @@ def _card(title, note, rows):
     return text.rstrip("\n")
 
 
+async def _get_many(client, chat_id, ids):
+    found = []
+    for start in range(0, len(ids), _TELEGRAM_BATCH):
+        found += await call_with_flood_retry(
+            client.get_messages,
+            chat_id,
+            list(ids[start : start + _TELEGRAM_BATCH]),
+            _max_wait=_MAX_BATCH_WAIT,
+        ) or []
+    return found
+
+
 async def _collect_sources(client, message, args, count, max_batch):
     if args["link"]:
-        found, source = await get_tg_link_message(args["link"])
+        user_id = (message.from_user or message.sender_chat).id
+        found, source = await get_tg_link_message(args["link"], user_id)
         if source == "user" and not Config.effective_bin_channel():
             raise ValueError(
                 "Links from chats the bot cannot read need BIN_CHANNEL."
             )
         if isinstance(found, list):
             links = found[:max_batch]
-            messages = []
-            for link in links:
+            ids = [int(link.replace("=", "/").rsplit("/", 1)[1]) for link in links]
+            for at, link in enumerate(links):
                 try:
-                    one, _ = await get_tg_link_message(link)
-                    messages.append(one)
+                    one, _ = await get_tg_link_message(link, user_id)
+                    break
                 except Exception as error:
                     LOGGER.warning(f"FileToLink skipped {link}: {error}")
-            return messages, len(links)
+            else:
+                return [], len(found)
+            rest = await _get_many(one._client, one.chat.id, ids[at + 1 :])
+            # In private chats an id can belong to another dialog.
+            messages = [one] + [
+                msg for msg in rest if msg.chat and msg.chat.id == one.chat.id
+            ]
+            return messages, len(found)
         return [found], 1
     reply = message.reply_to_message
     if count == 1:
         return [reply], 1
-    found = await client.get_messages(
-        message.chat.id, list(range(reply.id, reply.id + count))
-    )
-    return list(found or []), count
+    return await _get_many(
+        client, message.chat.id, range(reply.id, reply.id + count)
+    ), count
 
 
-async def _resolve_poster(spec):
+async def _resolve_poster(spec, user_id):
     if not spec:
         return None
     if not is_telegram_link(spec):
         return {"url": spec}
-    found, _ = await get_tg_link_message(spec)
+    found, _ = await get_tg_link_message(spec, user_id)
     if isinstance(found, list) or not found or getattr(found, "empty", False):
         raise ValueError("The cover art link must point to one message.")
     if Config.effective_bin_channel():
@@ -707,23 +756,27 @@ async def _resolve_poster(spec):
     return {"chat_id": int(found.chat.id), "message_id": int(found.id)}
 
 
-async def _extras_links(client, message, args):
-    if database.db is None:
+async def _extras_links(client, message, args, count=None):
+    needs_db = any(args[key] for key in ("ttl", "poster", "playlist", "merge"))
+    if needs_db and database.db is None:
         await send_message(message, _DB_NEEDED)
         return
     if not args["link"] and not message.reply_to_message:
         await send_message(message, extras_usage())
         return
     max_batch = max(1, int(Config.MAX_BATCH_FILES or 50))
-    count = _batch_count((message.text or "").split()[1:])
+    if count is None:
+        count = _batch_count((message.text or "").split()[1:])
     if count is None or not 1 <= count <= max_batch:
         await send_message(message, f"Batch count must be between 1 and {max_batch}.")
         return
 
-    status = await send_message(message, "<i>◷ Generating links...</i>")
+    status = await send_message(message, "<i>◷ Generating links... Please wait.</i>")
     try:
         sources, asked = await _collect_sources(client, message, args, count, max_batch)
-        poster = await _resolve_poster(args["poster"])
+        poster = await _resolve_poster(
+            args["poster"], (message.from_user or message.sender_chat).id
+        )
     except Exception as error:
         LOGGER.error(f"FileToLink source resolution failed: {error}")
         await edit_message(
@@ -744,7 +797,7 @@ async def _extras_links(client, message, args):
     def name_of(item):
         return get_filename(item[0], item[1])
 
-    merge = args["merge"] and len(picked) > 1
+    merge = args["merge"] and asked > 1
     is_split = False
     if merge:
         blocker = merge_blocker(picked, asked, lambda item: escape(name_of(item)))
@@ -756,20 +809,32 @@ async def _extras_links(client, message, args):
     ttl = args["ttl"]
     exp = int(time() + ttl) if ttl else None
     expires_in = get_readable_time(ttl) if ttl else ""
-    minted = []
-    for msg, media in picked:
-        try:
-            chat_id, message_id, _ = await prepare_stored_media(msg, expires_at=exp)
-        except Exception as error:
-            LOGGER.error(f"FileToLink failed for {getattr(msg, 'id', '?')}: {error}")
-            continue
-        token = _stream_token(chat_id, message_id, "")
+    try:
+        stored = await prepare_stored_batch(
+            [msg for msg, _ in picked],
+            message.from_user or message.sender_chat,
+            expires_at=exp,
+        )
+    except Exception as error:
+        LOGGER.error(f"FileToLink batch failed: {error}")
+        await edit_message(
+            status,
+            f"<b>✦ LINK GENERATION FAILED</b>\n<i>{escape(str(error))}</i>",
+        )
+        return
+
+    async def mint(item, kept):
+        if not kept:
+            return None
+        token = _stream_token(kept[0], kept[1], "")
         if exp or poster:
             if not await database.set_filetolink_link(token, exp=exp, poster=poster):
-                continue
+                return None
         else:
             await database.clear_filetolink_link(token)
-        minted.append((token, name_of((msg, media)), media))
+        return token, name_of(item), item[1]
+
+    minted = [one for one in await gather(*map(mint, picked, stored)) if one]
     if not minted:
         await edit_message(status, "<b>✦ LINK GENERATION FAILED</b>\n<i>Try again.</i>")
         return
@@ -779,7 +844,15 @@ async def _extras_links(client, message, args):
     buttons = ButtonMaker()
     rows = [("Size", get_readable_file_size(total)), ("Files", f"{len(minted)} of {asked}")]
 
-    if merge and len(minted) > 1:
+    if merge and len(minted) < len(picked):
+        await edit_message(
+            status,
+            "<b>✦ COULD NOT MERGE</b>\n"
+            f"<i>Only {len(minted)} of {len(picked)} parts could be linked. Try again.</i>",
+        )
+        return
+
+    if merge:
         durs = [int(getattr(media, "duration", 0) or 0) for *_, media in minted]
         trims = [0] * len(minted)
         if is_split:
@@ -826,34 +899,91 @@ async def _extras_links(client, message, args):
         )
         return
 
-    for index, (token, name, media) in enumerate(minted, start=1):
+    if asked == 1:
+        token, name, media = minted[0]
         markup, stream_link, download_link = await generate_link_markup(
             0, 0, name, token
         )
         caption = build_caption(
-            "YOUR LINKS ARE READY" if len(minted) == 1 else f"BATCH FILE {index}",
+            "YOUR LINKS ARE READY",
             name,
             get_readable_file_size(getattr(media, "file_size", 0) or 0),
             stream_link,
             download_link,
             expires_in,
         )
-        if len(minted) == 1:
-            await edit_message(status, caption, markup)
-            return
-        await send_message(message, caption, markup)
+        await edit_message(status, caption, markup)
+        return
+
+    await edit_message(
+        status, f"<i>◷ {len(minted)} files are ready. Sending their links...</i>"
+    )
+    unsent = await _send_batch_links(message, minted, expires_in)
     page = await create_filetolink_playlist(
         f"FileToLink batch ({len(minted)} files)", items, exp=exp
     )
     if page:
         buttons.url_button("▶️ OPEN PLAYLIST", page, style=ButtonStyle.PRIMARY)
+    if len(minted) < asked:
+        rows.append(("Failed", asked - len(minted)))
+    if unsent:
+        rows.append(("Not Sent", unsent))
     if expires_in:
         rows.append(("Expires In", expires_in))
-    await edit_message(
-        status,
-        _card("BATCH COMPLETED", "Every link is ready.", rows),
+    note = "Some links could not be sent." if unsent else "All generated links are above."
+    summary = (
+        _card("BATCH COMPLETED", note, rows),
         buttons.build_menu(1) if page else None,
     )
+    # A new message, so the playlist comes after the links.
+    if isinstance(await send_message(message, *summary), str):
+        await edit_message(status, *summary)
+    else:
+        await delete_message(status)
+
+
+async def _send_batch_links(message, minted, expires_in):
+    """Send every link, several files per message. Returns how many were not sent."""
+    slots = Semaphore(5)  # shortener sites reject bursts
+
+    async def links_of(token, name):
+        async with slots:
+            return (await generate_link_markup(0, 0, name, token))[1:]
+
+    links = await gather(*(links_of(token, name) for token, name, _ in minted))
+    total = len(minted)
+    unsent = 0
+    for start in range(0, total, _LINKS_PER_MESSAGE):
+        group = minted[start : start + _LINKS_PER_MESSAGE]
+        buttons = ButtonMaker()
+        text = f"<b>✦ BATCH FILES {start + 1}-{start + len(group)} OF {total}</b>"
+        if expires_in:
+            text += f"\n<i>Links expire in {escape(expires_in)}.</i>"
+        for number, (_, name, media) in enumerate(group, start=start + 1):
+            stream_link, download_link = links[number - 1]
+            size = get_readable_file_size(getattr(media, "file_size", 0) or 0)
+            text += f"\n\n<b>{number}.</b> <code>{escape(str(name))}</code>\n"
+            text += f"├─ <b>Size</b> : <code>{size}</code>\n"
+            for edge, label, link in (
+                ("├─", "Stream", stream_link),
+                ("╰─", "Download", download_link),
+            ):
+                text += (
+                    f'{edge} <b>{label}</b> : <a href="{escape(str(link))}">'
+                    f"{escape(str(link))}</a>\n"
+                )
+            text = text.rstrip("\n")
+            buttons.url_button(
+                f"▶️ STREAM {number}", stream_link, style=ButtonStyle.PRIMARY
+            )
+            buttons.url_button(
+                f"⬇️ DOWNLOAD {number}", download_link, style=ButtonStyle.SUCCESS
+            )
+        sent = await send_message(message, text, buttons.build_menu(2))
+        if isinstance(sent, str):
+            LOGGER.error(f"FileToLink batch links not sent: {sent}")
+            unsent += len(group)
+    return unsent
 
 
 async def _delete_link(message, args):

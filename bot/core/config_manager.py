@@ -235,6 +235,7 @@ class Config:
     DRIVE_CATEGORY_SA = ""
     UPSTREAM_REPO = "https://github.com/its-niloy/Amaterasu"
     UPSTREAM_BRANCH = "main"
+    AUTO_RESTART = True
     AUTO_UPDATE = False  # opt-in; never modify a deployment checkout by default
     UPDATE_PKGS = False  # default off — pin and update explicitly to avoid surprises
     USENET_SERVERS = []
@@ -288,16 +289,6 @@ class Config:
     SUBTITLE_LANGS = "en"
     OPENSUBTITLES_API = ""
 
-    # Phase 4.5/4.6/4.7 — additional rclone upload remotes. When set,
-    # these appear as upload destination options in the existing rclone
-    # upload flow. No new code — just config registration + README docs.
-    # Each value is the rclone remote name (e.g., 'myb2' for a B2 remote
-    # configured via `rclone config`).
-    RCLONE_SFTP_REMOTE = ""
-    RCLONE_WEBDAV_REMOTE = ""
-    RCLONE_B2_REMOTE = ""
-    RCLONE_ONEDRIVE_REMOTE = ""
-    RCLONE_DROPBOX_REMOTE = ""
 
     # Telegram Premium bot detection. Set automatically at startup.
     IS_PREMIUM_BOT = False
@@ -335,18 +326,8 @@ class Config:
     MAX_BATCH_FILES = 50
     CHANNEL = False
     BANNED_CHANNELS = ""
-    TOKEN_ENABLED = False
-    TOKEN_TTL_HOURS = 24
     SHORTEN_ENABLED = False
     SHORTEN_MEDIA_LINKS = False
-    URL_SHORTENER_API_KEY = ""
-    URL_SHORTENER_SITE = ""
-    GLOBAL_RATE_LIMIT = False
-    MAX_GLOBAL_REQUESTS_PER_MINUTE = 4
-    RATE_LIMIT_ENABLED = False
-    MAX_FILES_PER_PERIOD = 2
-    RATE_LIMIT_PERIOD_MINUTES = 1
-    MAX_QUEUE_SIZE = 100
 
     # When True (default), docker-compose binds the web UI to 127.0.0.1 only —
     # operators must put a reverse proxy (nginx, Caddy, Cloudflare Tunnel) in
@@ -392,10 +373,7 @@ class Config:
     CLOUDFLARE_TUNNEL_AUTO_URL = True
     CLOUDFLARE_TUNNEL_AUTO_FQDN = None
     NAME = "Amaterasu"
-    SLEEP_THRESHOLD = 600
-    WORKERS = 8
     BIND_ADDRESS = "0.0.0.0"
-    PING_INTERVAL = 840
 
     @classmethod
     def get(cls, key):

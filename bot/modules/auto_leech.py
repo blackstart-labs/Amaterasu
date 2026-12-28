@@ -68,6 +68,7 @@ async def auto_leech_listener(client, message):
     for idx, link in enumerate(media_links, start=1):
         msg_copy = copy.copy(message)
         msg_copy._client = getattr(message, "_client", client)
-        msg_copy.task_id = int(f"{message.id}{idx}")
+        # The separator keeps message 12 link 3 apart from message 123.
+        msg_copy.task_id = f"{message.id}-{idx}"
         msg_copy.text = f"/{leech_cmd} {link}"
         await leech(client, msg_copy)

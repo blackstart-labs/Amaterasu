@@ -483,6 +483,7 @@ async def test_ytdlp_fallback_preserves_credentials_without_mutating_saved_optio
     original_options = {"http_headers": {"Referer": "https://example.com/"}}
     listener = SimpleNamespace(
         is_cancelled=False,
+        user_id=1,
         user_dict={"YT_DLP_OPTIONS": original_options},
         download_headers="Authorization: Bearer abc\nUser-Agent: custom",
         link="https://example.com/video",
@@ -510,6 +511,7 @@ async def test_ytdlp_fallback_preserves_credentials_without_mutating_saved_optio
             "is_generic_ytdlp_result": lambda _: False,
             "YoutubeDLHelper": lambda _: SimpleNamespace(add_download=download),
             "LOGGER": logging.getLogger(__name__),
+            "is_sudo_user": lambda _: True,
         },
     )
     assert await fallback(listener, "/downloads") is True

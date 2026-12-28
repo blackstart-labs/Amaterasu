@@ -1,4 +1,5 @@
 from asyncio import TimeoutError as AsyncTimeoutError, wait_for
+from html import escape
 from io import BytesIO
 from shlex import split as shlex_split
 
@@ -12,10 +13,8 @@ from ..helper.telegram_helper.message_utils import send_file, send_message
 #  - Owner-only (sudo is not enough; sudo accounts may be phished)
 #  - Use shlex.split + create_subprocess_exec when possible (no shell=True)
 #  - 60s timeout kills the subprocess (no orphans)
-#  - Output capped at 100k chars
 #  - Every invocation logged with user_id, chat_id, and command
 SHELL_TIMEOUT = 60
-SHELL_MAX_OUTPUT = 100_000
 
 
 async def _run_cmd_with_timeout(cmd, shell, timeout):
@@ -117,16 +116,15 @@ async def run_shell(_, message):
 
     reply = ""
     if len(stdout) != 0:
-        reply += f"*Stdout*\n<code>{stdout}</code>\n"
+        reply += f"<b>Stdout</b>\n<code>{escape(stdout)}</code>\n"
         LOGGER.info(f"Shell - {cmd} - {stdout[:500]}")
     if len(stderr) != 0:
-        reply += f"*Stderr*\n<code>{stderr}</code>"
+        reply += f"<b>Stderr</b>\n<code>{escape(stderr)}</code>"
         LOGGER.error(f"Shell - {cmd} - {stderr[:500]}")
 
-    if len(reply) > SHELL_MAX_OUTPUT:
-        reply = reply[:SHELL_MAX_OUTPUT] + "\n... (truncated)"
     if len(reply) > 3000:
-        with BytesIO(str.encode(reply)) as out_file:
+        output = f"{stdout}\n{stderr}".strip()
+        with BytesIO(output.encode()) as out_file:
             out_file.name = "shell_output.txt"
             await send_file(message, out_file)
     elif len(reply) != 0:

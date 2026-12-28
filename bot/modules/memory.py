@@ -1,4 +1,5 @@
-from asyncio import all_tasks
+from asyncio import all_tasks, to_thread
+from html import escape
 from time import time
 
 from pyrogram.enums import ButtonStyle
@@ -123,7 +124,7 @@ def _menu(user_id, view="main"):
     if view == "top":
         rows = []
         for row in profiler.top(12):
-            rows.append((row["where"], f"{readable(row['size'])} / {row['count']}"))
+            rows.append((escape(row["where"]), f"{readable(row['size'])} / {row['count']}"))
         if not rows:
             rows = [("Profiler", "not running")]
         buttons.data_button("Refresh", f"mem {user_id} top", position="header")
@@ -132,7 +133,7 @@ def _menu(user_id, view="main"):
             "Close", f"mem {user_id} close", position="footer", style=ButtonStyle.DANGER
         )
         seen = (
-            f"since {int(time() - profiler.started_at)}s ago"
+            f"profiled for {int(time() - profiler.started_at)}s"
             if profiler.started_at
             else ""
         )
@@ -190,7 +191,11 @@ async def memory_callback(_, query):
         await query.answer()
 
     view = action if action in ("main", "detail", "top") else "main"
-    text, markup = _menu(user_id, view)
+    if view == "top":
+        # A tracemalloc snapshot can take seconds on a large heap.
+        text, markup = await to_thread(_menu, user_id, view)
+    else:
+        text, markup = _menu(user_id, view)
     await edit_message(query.message, text, markup)
 
 

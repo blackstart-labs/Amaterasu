@@ -1,24 +1,31 @@
+import importlib
 import shutil
 import stat
 import sys
 import tarfile
 import zipfile
+from asyncio import to_thread
 from hashlib import sha256
 from json import loads as json_loads
 from pathlib import Path
+from re import IGNORECASE
+from re import match as re_match
+from re import sub as re_sub
 from time import time
+from urllib.parse import quote
 from uuid import uuid4
 
 from .. import LOGGER
 from .config_manager import Config
-from .plugin_manager import MANIFEST_NAMES, PluginManifest, read_manifest
+from .plugin_manager import MANIFEST_NAMES, NAME_RE, PluginManifest, read_manifest
 
 DEFAULT_SLUG = "its-niloy/Amaterasu"
 DEFAULT_BRANCH = "main"
 INDEX_PATH = "plugins/index.json"
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_UNPACKED = 48 * 1024 * 1024
-MAX_MEMBERS = 512
+# Counts a whole repository archive; the bot's own repo is past 550 entries.
+MAX_MEMBERS = 8192
 MANIFEST_DEPTH = 3
 INDEX_TTL = 900
 STAGE_TTL = 900
@@ -97,9 +104,11 @@ def _extract_zip(archive, dest):
 
 def _extract_tar(archive, dest):
     with tarfile.open(archive) as bundle:
-        members = bundle.getmembers()
-        _guard(len(members), sum(m.size for m in members))
-        for member in members:
+        total = 0
+        # Checked while reading: getmembers() would unpack a whole bomb first.
+        for count, member in enumerate(bundle, 1):
+            total += member.size
+            _guard(count, total)
             if member.issym() or member.islnk():
                 raise InstallError(f"archive contains a link: {member.name}")
             if not (member.isfile() or member.isdir()):
@@ -160,46 +169,50 @@ def digest(path):
 async def download(url, dest):
     from niquests import AsyncSession
 
-    async with AsyncSession() as session:
-        response = await session.get(url, allow_redirects=True, timeout=60)
-        if response.status_code != 200:
-            raise InstallError(f"download failed with HTTP {response.status_code}")
-        declared = response.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > MAX_ARCHIVE:
-            raise InstallError(
-                f"the file is {declared} bytes, the limit is {MAX_ARCHIVE}"
+    size = 0
+    try:
+        async with AsyncSession() as session:
+            response = await session.get(
+                url, allow_redirects=True, timeout=60, stream=True
             )
-        body = response.content or b""
-        if not body:
-            raise InstallError("the download was empty")
-        if len(body) > MAX_ARCHIVE:
-            raise InstallError(
-                f"the file is {len(body)} bytes, the limit is {MAX_ARCHIVE}"
-            )
-        with open(dest, "wb") as handle:
-            handle.write(body)
+            if response.status_code != 200:
+                why = f"download failed with HTTP {response.status_code}"
+                if response.status_code == 404:
+                    why += " (no such public repo, branch or file)"
+                raise InstallError(why)
+            with open(dest, "wb") as handle:
+                async for chunk in await response.iter_content(65536):
+                    size += len(chunk)
+                    if size > MAX_ARCHIVE:
+                        raise InstallError(
+                            f"the file is larger than the {MAX_ARCHIVE} byte limit"
+                        )
+                    handle.write(chunk)
+    except InstallError:
+        raise
+    except Exception as err:
+        raise InstallError(f"download failed: {err or type(err).__name__}") from err
+    if not size:
+        raise InstallError("the download was empty")
     return dest
 
 
 def github_archive_url(spec):
-    text = str(spec or "").strip()
-    for prefix in ("https://github.com/", "http://github.com/", "github.com/"):
-        if text.startswith(prefix):
-            text = text[len(prefix) :]
-    text = text.rstrip("/")
-    if text.endswith(".git"):
-        text = text[:-4]
-    branch = "main"
-    if "@" in text:
-        text, branch = text.rsplit("@", 1)
-    if text.count("/") == 3 and "/tree/" in text:
-        owner_repo, branch = text.split("/tree/", 1)
-        text = owner_repo
-    parts = [p for p in text.split("/") if p]
-    if len(parts) != 2:
+    text = re_sub(
+        r"^(https?://)?(www\.)?github\.com/", "", str(spec or "").strip(), flags=IGNORECASE
+    )
+    text = text.split("?", 1)[0].split("#", 1)[0].strip("/")
+    ref = "HEAD"
+    if "/tree/" in text:
+        text, ref = text.split("/tree/", 1)
+    elif "@" in text:
+        text, ref = text.split("@", 1)
+    text = text.strip("/").removesuffix(".git")
+    parts = text.split("/")
+    if len(parts) != 2 or not all(parts) or not ref:
         raise InstallError(f"expected owner/repo, got {spec!r}")
-    owner, repo = parts
-    return f"https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{branch}"
+    owner, repo = (quote(part, safe="") for part in parts)
+    return f"https://codeload.github.com/{owner}/{repo}/tar.gz/{quote(ref)}"
 
 
 async def install_dependencies(specs):
@@ -226,10 +239,11 @@ async def install_dependencies(specs):
     for cmd in attempts:
         _, err, code = await cmd_exec(cmd)
         if code == 0:
+            importlib.invalidate_caches()
             return True, ""
         last = err or f"exit code {code}"
         LOGGER.warning(f"dependency install failed with {cmd[0]}: {last[:300]}")
-    return False, last[:500]
+    return False, last
 
 
 def index_problem(payload):
@@ -256,6 +270,7 @@ class PluginInstaller:
         self.manager = manager
         self._index = []
         self._index_at = 0.0
+        self._index_urls = []
         self.problems = []
 
     @property
@@ -271,8 +286,16 @@ class PluginInstaller:
         return urls
 
     async def fetch_index(self, force=False):
-        if not force and self._index and time() - self._index_at < INDEX_TTL:
+        urls = self.index_urls()
+        # A failed read is retried sooner, but not on every button press.
+        ttl = INDEX_TTL if self._index else 30
+        if (
+            not force
+            and urls == self._index_urls
+            and time() - self._index_at < ttl
+        ):
             return self._index
+        self._index_urls = urls
 
         entries = []
         seen = set()
@@ -332,7 +355,10 @@ class PluginInstaller:
                     if not isinstance(item, dict):
                         continue
                     name = str(item.get("id") or item.get("name") or "").strip()
-                    if not name or name in seen:
+                    if name in seen:
+                        continue
+                    if not re_match(NAME_RE, name):
+                        LOGGER.warning(f"plugin index {url}: invalid id {name!r}")
                         continue
                     if not (item.get("url") or item.get("repo")):
                         LOGGER.warning(
@@ -407,7 +433,7 @@ class PluginInstaller:
                 )
         folder = self._fresh_stage()
         try:
-            extract_archive(archive, folder)
+            await to_thread(extract_archive, archive, folder)
             roots = find_plugin_roots(folder)
         except InstallError:
             shutil.rmtree(folder, ignore_errors=True)
@@ -462,15 +488,20 @@ class PluginInstaller:
     async def stage_entry(self, item, pick=None):
         if item.get("repo"):
             return await self.stage_github(item["repo"], pick=pick or item["id"])
-        return await self.stage_url(item["url"], item.get("sha256"), pick=pick)
+        return await self.stage_url(
+            item["url"], item.get("sha256"), pick=pick or item["id"]
+        )
 
     async def finalize(
         self, staged_root, manifest, source="local", url="", cleanup=True
     ):
         name = manifest.name
         target = self.manager.dir_of(name)
+        old = self.manager.get(name)
+        # Updating a disabled plugin must not switch it back on.
+        enabled = old.enabled if old else True
 
-        if name in self.manager.records:
+        if old:
             await self.manager.unload(name)
 
         backup = None
@@ -480,7 +511,7 @@ class PluginInstaller:
         try:
             shutil.copytree(staged_root, target)
             ok, err = await self.manager.load(
-                name, enabled=True, source=source, url=url
+                name, enabled=enabled, source=source, url=url
             )
             if not ok:
                 raise InstallError(err)
@@ -488,7 +519,10 @@ class PluginInstaller:
             shutil.rmtree(target, ignore_errors=True)
             if backup is not None:
                 backup.rename(target)
-                await self.manager.load(name)
+            if old:
+                await self.manager.load(
+                    name, enabled=enabled, source=old.source, url=old.url
+                )
             raise InstallError(str(err)) from err
         finally:
             if cleanup:
@@ -500,6 +534,16 @@ class PluginInstaller:
         LOGGER.info(f"Plugin {name} v{manifest.version} installed from {source}")
         return True
 
+    def shipped(self, name):
+        """Whether the plugin is part of the bot's own files."""
+        try:
+            index = json_loads(
+                (self.manager.plugins_dir / "index.json").read_text(encoding="utf-8")
+            )
+            return any(item.get("id") == name for item in index["plugins"])
+        except Exception:
+            return False
+
     async def uninstall(self, name):
         if name in self.manager.records:
             await self.manager.unload(name)
@@ -507,7 +551,12 @@ class PluginInstaller:
             target = self.manager.dir_of(name)
         except ValueError as err:
             return False, str(err)
-        if target.is_dir():
+        # Deleting shipped files would block auto-update (dirty tree) and the next
+        # rebuild would bring the plugin back, so those are only kept unloaded.
+        shipped = self.shipped(name)
+        if shipped:
+            pass
+        elif target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
         elif self.manager.legacy_file(name).is_file():
             self.manager.legacy_file(name).unlink(missing_ok=True)
@@ -519,6 +568,8 @@ class PluginInstaller:
             await database.rm_plugin(name)
         except Exception as err:
             LOGGER.error(f"plugin {name}: could not clear the database record: {err}")
+        if shipped:
+            await self.manager.set_autoload(name, False)
         LOGGER.info(f"Plugin {name} uninstalled")
         return True, ""
 

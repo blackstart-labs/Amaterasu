@@ -1,6 +1,7 @@
 from ast import literal_eval
 from asyncio import Event, wait_for
 from functools import partial
+from html import escape
 from time import time
 
 from aiofiles.os import path as aiopath
@@ -23,6 +24,7 @@ from ..helper.ext_utils.multi_leech_utils import (
     should_collect_multi_leech,
 )
 from ..helper.ext_utils.status_utils import get_readable_file_size, get_readable_time
+from ..helper.ext_utils.task_guard import is_sudo_user, safe_ytdlp_options
 from ..helper.ext_utils.task_manager import pre_task_check
 from ..helper.listeners.task_listener import TaskListener
 from ..helper.mirror_leech_utils.download_utils.yt_dlp_download import (
@@ -507,7 +509,16 @@ class YtDlp(TaskListener):
 
         await self.get_tag(text)
 
-        opt = opt or self.user_dict.get("YT_DLP_OPTIONS") or Config.YT_DLP_OPTIONS
+        opt = opt or self.user_dict.get("YT_DLP_OPTIONS")
+        if opt and not is_sudo_user(self.user_id):
+            opt, refused = safe_ytdlp_options(opt)
+            if refused:
+                await send_message(
+                    self.message,
+                    "Your task is starting without these yt-dlp options, which can't be "
+                    f"used here: <code>{escape(', '.join(refused))}</code>",
+                )
+        opt = opt or Config.YT_DLP_OPTIONS
 
         if not self.link and (reply_to := self.message.reply_to_message):
             if reply_to.text:
@@ -539,6 +550,7 @@ class YtDlp(TaskListener):
         self._set_mode_engine()
         if not await self.resolve_merge_encode_profile():
             # Leave the shared folder so sibling merge tasks do not wait forever.
+            await self._release_unstarted_siblings(self.multi - 1)
             await self.remove_from_same_dir("Merge encode profile was not resolved.")
             await delete_links(self.message)
             return

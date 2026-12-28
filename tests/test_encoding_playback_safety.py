@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, Mock
 
 from pytest import mark, raises
 
+from bot.helper.ext_utils.merge_media import comparable_probes
+
 ROOT = Path(__file__).resolve().parents[1]
 MEDIA_UTILS_PATH = ROOT / "bot" / "helper" / "ext_utils" / "media_utils.py"
 
@@ -39,6 +41,7 @@ def _load_media_helpers(*names):
         return parsed if isfinite(parsed) and parsed > 0 else 0
 
     namespace = {
+        "comparable_probes": comparable_probes,
         "_MATROSKA_EXTENSIONS": {".mkv", ".mka"},
         "_ENCODE_CONTAINERS": {"mkv", "mp4", "mov", "webm"},
         "_MP4_EXTENSIONS": {".mp4", ".m4v", ".mov"},
@@ -281,12 +284,17 @@ def test_matroska_header_tolerance_keeps_other_video_and_audio_checks():
         reference = signature(probe, av_only=True)
         video["extradata_hash"] = "SHA256:third"
         assert signature(probe) != strict
-        assert (signature(probe, av_only=True) == reference) is (codec in {"h264", "hevc"})
+        assert signature(probe, av_only=True) == reference
         video["extradata_hash"] = "SHA256:first"
-        for stream, field, value in ((video, "height", 720), (video, "profile", "High"),
-                                     (video, "color_transfer", "smpte2084"),
-                                     (audio, "extradata_hash", "SHA256:different"), (audio, "channels", 6)):
-            original = stream[field]
+        for stream, field, value in ((video, "level", 41), (video, "profile", "High"), (video, "time_base", "1/90000"),
+                                     (audio, "extradata_hash", "SHA256:different"), (audio, "tags", {"language": "eng"})):
+            original = stream.get(field)
+            stream[field] = value
+            assert signature(probe, av_only=True) == reference
+            stream[field] = original
+        for stream, field, value in ((video, "height", 720), (video, "color_transfer", "smpte2084"),
+                                     (audio, "profile", "HE-AAC"), (audio, "channels", 6)):
+            original = stream.get(field)
             stream[field] = value
             changed = signature(probe, av_only=True)
             assert changed != reference

@@ -13,7 +13,7 @@ from base64 import urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from json import JSONDecodeError, dumps, loads
-from pickle import dumps as pickle_dumps
+from pickle import Unpickler, UnpicklingError, dumps as pickle_dumps
 from re import split as re_split
 from urllib.parse import urlencode
 
@@ -123,6 +123,37 @@ def build_google_authorization_url(
     if login_hint:
         params["login_hint"] = login_hint
     return f"{GOOGLE_AUTH_URI}?{urlencode(params)}"
+
+
+_PICKLE_GLOBALS = {
+    "_codecs": {"encode"},
+    "builtins": {"object"},
+    "__builtin__": {"object"},
+    "copyreg": {"_reconstructor"},
+    "copy_reg": {"_reconstructor"},
+    "datetime": {"datetime", "timedelta", "timezone"},
+    "google.oauth2.credentials": {"Credentials"},
+    "google.auth._regional_access_boundary_utils": {
+        "_RegionalAccessBoundaryData",
+        "_RegionalAccessBoundaryManager",
+        "_RegionalAccessBoundaryRefreshManager",
+    },
+}
+
+
+class _CredentialsUnpickler(Unpickler):
+    def find_class(self, module, name):
+        if name not in _PICKLE_GLOBALS.get(module, ()):
+            raise UnpicklingError(
+                "This token.pickle is not a Google login file. "
+                "Make a new one with /tokengen and upload it again."
+            )
+        return super().find_class(module, name)
+
+
+def load_google_credentials(file):
+    """Load token.pickle. Users upload these, and plain pickle can run code."""
+    return _CredentialsUnpickler(file).load()
 
 
 def serialize_google_credentials(

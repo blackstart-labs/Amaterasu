@@ -3,7 +3,6 @@ from json import loads as json_loads
 from os import listdir, remove, replace
 from os import path as ospath
 from pickle import dump as pdump
-from pickle import load as pload
 from random import randrange
 from re import search as re_search
 from tempfile import NamedTemporaryFile
@@ -22,6 +21,7 @@ from tenacity import (
 )
 
 from ....core.config_manager import Config
+from ...ext_utils.google_token import load_google_credentials
 from ...ext_utils.links_utils import is_gdrive_id
 
 LOGGER = getLogger(__name__)
@@ -179,7 +179,7 @@ class GoogleDriveHelper:
         elif ospath.exists(self.token_path):
             LOGGER.info(f"Authorize with {self.token_path}")
             with open(self.token_path, "rb") as f:
-                credentials = pload(f)
+                credentials = load_google_credentials(f)
             if validate and not getattr(credentials, "valid", False):
                 if not getattr(credentials, "refresh_token", None):
                     raise GoogleDriveCredentialError(

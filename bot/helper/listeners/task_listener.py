@@ -27,7 +27,6 @@ from ... import (
     queued_up,
     queued_dl,
     queue_dict_lock,
-    same_directory_lock,
     DOWNLOAD_DIR,
     multi_tags,
 )
@@ -356,7 +355,7 @@ class TaskListener(TaskConfig):
         if self.is_leech and not self.thumb:
             cover_url = self.encode_profile.get("cover_image", "").strip()
             if cover_url:
-                cover_thumb = await download_custom_thumb(cover_url)
+                cover_thumb = await download_custom_thumb(cover_url, self.user_id)
                 if cover_thumb:
                     self.thumb = cover_thumb
                     self._encode_cover_thumb = cover_thumb
@@ -487,47 +486,46 @@ class TaskListener(TaskConfig):
             and self.same_dir
             and self.mid in self.same_dir[self.folder_name]["tasks"]
         ):
-            async with same_directory_lock:
-                while True:
-                    async with task_dict_lock:
-                        if self.mid not in self.same_dir[self.folder_name]["tasks"]:
-                            return
-                        if (
-                            self.same_dir[self.folder_name]["total"] <= 1
-                            or len(self.same_dir[self.folder_name]["tasks"]) > 1
-                        ):
-                            shared = self.same_dir[self.folder_name]
-                            if shared["total"] > 1:
-                                shared["tasks"].remove(self.mid)
-                                shared["total"] -= 1
-                                spath = f"{self.dir}{self.folder_name}"
-                                # Stage finished sibling data in a group-owned
-                                # directory instead of another live task's dir,
-                                # so a later failure of that task cannot delete it.
-                                stage = shared.setdefault(
-                                    "stage_dir", f"{DOWNLOAD_DIR}.same-dir-{self.mid}"
-                                )
-                                des_path = f"{stage}{self.folder_name}"
-                                LOGGER.info(f"Moving files from {self.mid} to {stage}")
-                                await move_and_merge(spath, des_path, self.mid)
-                                multi_links = True
-                            else:
-                                if self.is_merge:
-                                    if shared.get("merge_finalizer_claimed"):
-                                        return
-                                    shared["merge_finalizer_claimed"] = self.mid
-                                if stage := shared.pop("stage_dir", None):
-                                    staged = f"{stage}{self.folder_name}"
-                                    if await aiopath.exists(staged):
-                                        LOGGER.info(f"Collecting staged files into {self.mid}")
-                                        await move_and_merge(
-                                            staged,
-                                            f"{self.dir}{self.folder_name}",
-                                            "staged",
-                                        )
-                                    await clean_download(stage)
-                            break
-                    await sleep(1)
+            while True:
+                async with task_dict_lock:
+                    if self.mid not in self.same_dir[self.folder_name]["tasks"]:
+                        return
+                    if (
+                        self.same_dir[self.folder_name]["total"] <= 1
+                        or len(self.same_dir[self.folder_name]["tasks"]) > 1
+                    ):
+                        shared = self.same_dir[self.folder_name]
+                        if shared["total"] > 1:
+                            shared["tasks"].remove(self.mid)
+                            shared["total"] -= 1
+                            spath = f"{self.dir}{self.folder_name}"
+                            # Stage finished sibling data in a group-owned
+                            # directory instead of another live task's dir,
+                            # so a later failure of that task cannot delete it.
+                            stage = shared.setdefault(
+                                "stage_dir", f"{DOWNLOAD_DIR}.same-dir-{self.mid}"
+                            )
+                            des_path = f"{stage}{self.folder_name}"
+                            LOGGER.info(f"Moving files from {self.mid} to {stage}")
+                            await move_and_merge(spath, des_path, self.mid)
+                            multi_links = True
+                        else:
+                            if self.is_merge:
+                                if shared.get("merge_finalizer_claimed"):
+                                    return
+                                shared["merge_finalizer_claimed"] = self.mid
+                            if stage := shared.pop("stage_dir", None):
+                                staged = f"{stage}{self.folder_name}"
+                                if await aiopath.exists(staged):
+                                    LOGGER.info(f"Collecting staged files into {self.mid}")
+                                    await move_and_merge(
+                                        staged,
+                                        f"{self.dir}{self.folder_name}",
+                                        "staged",
+                                    )
+                                await clean_download(stage)
+                        break
+                await sleep(1)
         async with task_dict_lock:
             if self.is_cancelled:
                 return
@@ -769,15 +767,13 @@ class TaskListener(TaskConfig):
             and not getattr(self, "custom_name", "")
             and not self.name_swap
         ):
-            up_path, smart_error = await apply_listener_smart_autorename(
+            up_path = await apply_listener_smart_autorename(
                 self,
                 up_path,
                 self.user_dict.get("LEECH_PREFIX") or Config.LEECH_PREFIX or "",
                 self.user_dict.get("LEECH_SUFFIX") or Config.LEECH_SUFFIX or "",
             )
-            if smart_error:
-                await send_message(self.message, smart_error)
-                await self.on_upload_error(smart_error)
+            if self.is_cancelled:
                 return
             self.size = await get_path_size(up_path)
 
@@ -788,6 +784,10 @@ class TaskListener(TaskConfig):
             self.clear()
 
         self.subproc = None
+
+        # Heavy work is done; an upload must not block other finished tasks.
+        if release := getattr(self, "release_heavy_lock", None):
+            await release()
 
         add_to_queue, event = await check_running_tasks(self, "up")
         await start_from_queued()
@@ -1032,8 +1032,8 @@ class TaskListener(TaskConfig):
         if snapshot.failures:
             blocks.append("\n<b>✦ FAILED TASKS</b>\n\n")
             for failure in snapshot.failures:
-                task_name = escape(failure.name[:200])
-                error = escape(failure.error[:300])
+                task_name = escape(failure.name)
+                error = escape(failure.error)
                 blocks.append(
                     f"╭─ <b>TASK {failure.position:02d}</b> : <code>{task_name}</code>\n"
                     f"╰─ <b>Reason</b> : <i>{error}</i>\n\n"
@@ -1074,6 +1074,8 @@ class TaskListener(TaskConfig):
     async def on_multi_leech_task_error(self, error, abort_remaining=False):
         snapshot = await self._record_multi_leech_failure(error)
         summary = getattr(self, "multi_leech_summary", None)
+        if abort_remaining:
+            await self._release_unstarted_siblings(self.multi - 1)
         if abort_remaining and summary is not None:
             remaining = self._multi_leech_remaining()
             unstarted_snapshot = await summary.record_unstarted(
@@ -1096,6 +1098,12 @@ class TaskListener(TaskConfig):
             await database.rm_complete_task(
                 self.message.link or f"pm:{self.user_id}:{self.message.id}"
             )
+        if Config.USER_DAILY_QUOTA_GB or Config.USER_MONTHLY_QUOTA_GB:
+            await database.add_user_daily_usage(self.user_id, int(self.size or 0))
+        if rclone_path and not str(self.up_dest).startswith("mrcc:"):
+            from ...modules.rc_search import note_upload
+
+            note_upload(rclone_path, self.size, mime_type == "Folder")
         # Test doubles and older listeners may predate these attributes.
         is_tg_clone = getattr(self, "is_tg_clone", False)
         private_output = getattr(self, "private_output", False)
@@ -1115,9 +1123,15 @@ class TaskListener(TaskConfig):
         )
         msg += _premium_row("In Mode", self.mode[0], code=False)
         msg += _premium_row("Out Mode", self.mode[1], code=False)
+        for note in getattr(self, "merge_notes", None) or ():
+            msg += _premium_row("Merge Note", escape(note), code=False)
         LOGGER.info(f"Task Done: {self.name}")
         if is_tg_clone:
             stats = self.clone_stats
+            in_group = getattr(self, "is_super_chat", False)
+            group_msg = msg + _premium_row(
+                "Task By", self.tag, code=False, branch="╰─"
+            )
             buttons = ButtonMaker()
             msg += _premium_row("Copied", f"{stats['copied']} of {stats['asked']}")
             msg += _premium_row("Destinations", stats["dests"])
@@ -1126,7 +1140,12 @@ class TaskListener(TaskConfig):
             if stats["failed"]:
                 msg += _premium_row("Failed", stats["failed"])
             if stats["dead"]:
-                msg += _premium_row("Skipped Chats", len(stats["dead"]))
+                shown = "; ".join(f"{chat}: {why}" for chat, why in stats["dead"])
+                msg += _premium_row(
+                    "Skipped Chats", f"{len(stats['dead'])} ({escape(shown)})"
+                )
+            if stats.get("stopped"):
+                msg += _premium_row("Stopped Early", escape(stats["stopped"]))
             if stats["restricted"]:
                 msg += _premium_row("Restricted", len(stats["restricted"]))
             msg += _premium_row("Task By", self.tag, code=False, branch="╰─")
@@ -1142,22 +1161,30 @@ class TaskListener(TaskConfig):
                     "chat restricts forwarding</i>\n"
                 )
             if stats["restricted"]:
-                runs, total = restricted_runs(stats["restricted"])
+                runs = restricted_runs(stats["restricted"])
                 msg += (
                     f"\n⚠️ <i>{len(stats['restricted'])} messages have "
                     "forwarding restricted and were skipped. Fetch them with:</i>"
                 )
-                base = stats["link"].rsplit("/", 1)[0]
+                if stats["link"].startswith("tg:"):
+                    base = escape(stats["link"].rsplit("=", 1)[0]) + "="
+                else:
+                    base = stats["link"].split("?", 1)[0].rstrip("/")
+                    base = base.rsplit("/", 1)[0] + "/"
                 leech_cmd = BotCommands.LeechCommand
                 leech_cmd = leech_cmd[0] if isinstance(leech_cmd, list) else leech_cmd
                 for lo, hi in runs:
                     span = f"{lo}" if lo == hi else f"{lo}-{hi}"
-                    msg += f"\n<code>/{leech_cmd} {base}/{span}</code>"
-                if total > len(runs):
-                    msg += f"\n<i>and {total - len(runs)} more ranges</i>"
+                    msg += f"\n<code>/{leech_cmd} {base}{span}</code>"
             if link:
                 buttons.url_button("🔗 View Copy", link, style=ButtonStyle.PRIMARY)
-            await send_message(self.message, msg, buttons.build_menu(1))
+            button = buttons.build_menu(1) if link else None
+            if (getattr(self, "bot_pm", False) or private_output) and in_group:
+                await send_message(self.user_id, msg, button)
+                if private_output:
+                    # The report and links stay in the user's PM.
+                    msg, button = group_msg, _bot_pm_button()
+            await send_message(self.message, msg, button)
         elif self.is_yt:
             buttons = ButtonMaker()
             if mime_type == "Folder/Playlist":
@@ -1209,6 +1236,7 @@ class TaskListener(TaskConfig):
                 msg += _premium_row("Corrupted Files", mime_type)
             msg += _premium_row("Task By", self.tag, code=False, branch="╰─")
             msg += "\n"
+            group_msg = msg
             multi_leech_summary = getattr(self, "multi_leech_summary", None)
             playlist_url = None
             if multi_leech_summary is None:
@@ -1227,7 +1255,8 @@ class TaskListener(TaskConfig):
                 )
 
             if multi_leech_summary is None and (self.bot_pm or private_output):
-                pmsg = msg
+                # The playlist link is output too: PRIVATE_OUTPUT keeps it in PM.
+                pmsg = group_msg if private_output else msg
                 pmsg += "<b>✦ ACTION PERFORMED</b>\n\n"
                 pmsg += (
                     "╰─ <b>Result</b> : "

@@ -1,8 +1,9 @@
 import re
-from contextlib import suppress
+from asyncio import wait_for
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from logging import getLogger
+from unicodedata import combining, normalize
 from urllib.parse import quote
 
 from bot.core.config_manager import Config
@@ -13,27 +14,9 @@ from .http_client import get_client
 LOGGER = getLogger(__name__)
 
 
-_STOPWORDS = {
-    "is",
-    "the",
-    "a",
-    "an",
-    "of",
-    "and",
-    "in",
-    "on",
-    "at",
-    "by",
-    "to",
-    "for",
-    "with",
-    "or",
-}
-
-
 def _normalize_title(text: str) -> str:
-    norm = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
-    norm = re.sub(r"[^\w\s]", "", norm.lower()).strip()
+    norm = "".join(c for c in normalize("NFKD", text.lower()) if not combining(c))
+    norm = re.sub(r"[^\w\s]", "", norm.replace("&", " and ")).strip()
     return re.sub(r"\s+", " ", norm)
 
 
@@ -97,76 +80,66 @@ def _strip_part_one_tail(text: str) -> str | None:
     return None
 
 
+def _title_numbers(text: str) -> list[str]:
+    numbers = re.findall(r"\d+", text)
+    if not numbers and (sequel := _extract_sequel_num(text)):
+        numbers = [str(sequel)]
+    return numbers
+
+
 def title_match_score(
     query: str,
     res_title: str,
     year: str | None = None,
     res_year: str | None = None,
-    min_ratio: float = 0.55,
-    strict_year: bool = False,
 ) -> tuple[int, int, float]:
-    """Score candidate title similarity: higher tuple means a stronger match."""
-    if not query or not res_title:
-        return (0, 0, 0.0)
+    """Score a candidate title; tier 0 means "do not use it".
 
-    q_norm = _normalize_title(query)
-    r_norm = _normalize_title(res_title)
-
+    A wrong title is worse than none, so anything looser than an equal title
+    must be confirmed by the year or be a near-typo.
+    """
+    none = (0, 0, 0.0)
+    q_norm = _normalize_title(query or "")
+    r_norm = _normalize_title(res_title or "")
     if not q_norm or not r_norm:
-        return (0, 0, 0.0)
+        return none
 
     q_seq = _extract_sequel_num(query)
     r_seq = _extract_sequel_num(res_title)
     if q_seq is not None and r_seq is not None and q_seq != r_seq:
-        return (0, 0, 0.0)
+        return none
 
     year_bonus = 0
-    if year and res_year:
-        q_y_str = str(year)[:4]
-        r_y_str = str(res_year)[:4]
-        if q_y_str.isdigit() and r_y_str.isdigit():
-            diff = abs(int(q_y_str) - int(r_y_str))
-            if strict_year and diff > 1:
-                return (0, 0, 0.0)
-            year_bonus = 2 if diff == 0 else (1 if diff == 1 else 0)
+    q_year, r_year = str(year or "")[:4], str(res_year or "")[:4]
+    if q_year.isdigit() and r_year.isdigit():
+        # Release names and databases often disagree by one year.
+        diff = abs(int(q_year) - int(r_year))
+        if diff > 1:
+            return none
+        year_bonus = 2 - diff
 
-    if q_norm == r_norm:
-        return (4, year_bonus, 1.0)
+    ratio = SequenceMatcher(None, q_norm, r_norm).ratio()
+    # "Spider Man" and "Spider-Man", "S W A T" and "S.W.A.T." are equal.
+    if q_norm.replace(" ", "") == r_norm.replace(" ", ""):
+        return (4, year_bonus, ratio)
 
-    r_main = _extract_main_title(res_title)
-    seq_ratio = SequenceMatcher(None, q_norm, r_norm).ratio()
-    if r_main and q_norm == r_main:
-        return (3, year_bonus, seq_ratio)
+    same_year = year_bonus == 2
+    if same_year and q_norm == _extract_main_title(res_title):
+        return (3, year_bonus, ratio)
 
-    if q_base_raw := _strip_part_one_tail(query):
-        q_base_norm = _normalize_title(q_base_raw)
-        if q_base_norm and q_base_norm == r_norm:
-            return (2, year_bonus, seq_ratio)
+    base = _strip_part_one_tail(query)
+    if base and _normalize_title(base) == r_norm:
+        return (2, year_bonus, ratio)
+    if same_year and len(q_norm) >= 3 and r_norm.startswith(f"{q_norm} "):
+        return (2, year_bonus, ratio)
 
-    q_words = [w for w in q_norm.split() if w not in _STOPWORDS] or q_norm.split()
-    r_words = [w for w in r_norm.split() if w not in _STOPWORDS] or r_norm.split()
-
-    q_set = set(q_words)
-    r_set = set(r_words)
-
-    if not q_set or not r_set:
-        return (0, 0, 0.0)
-
-    intersection = q_set & r_set
-    overlap_q = len(intersection) / len(q_set)
-    overlap_r = len(intersection) / len(r_set)
-
-    if len(q_norm) >= 3 and r_norm.startswith(f"{q_norm} ") and overlap_q == 1.0:
-        return (2, year_bonus, seq_ratio)
-
-    if seq_ratio >= min_ratio or (overlap_q >= 0.5 and overlap_r >= 0.5):
-        return (1, year_bonus, seq_ratio)
-
-    return (0, 0, 0.0)
-
-
-def is_title_similar(query: str, res_title: str, min_ratio: float = 0.55) -> bool:
-    return title_match_score(query, res_title, min_ratio=min_ratio)[0] > 0
+    if (
+        len(q_norm) >= 8
+        and ratio >= (0.8 if same_year else 0.92)
+        and _title_numbers(query) == _title_numbers(res_title)
+    ):
+        return (1, year_bonus, ratio)
+    return none
 
 
 _IMDB_ID_RE = re.compile(r"(?i)\b(tt\d{5,10})\b")
@@ -216,35 +189,33 @@ def parse_media_id_override(raw_id: str | None) -> dict | None:
     return None
 
 
-def _select_best_candidate(
-    query: str,
-    items: list,
-    get_title,
-    get_year=None,
-    year: str | None = None,
-    strict_year: bool = False,
-):
-    """Pick the highest-scoring candidate matching query, breaking early on exact hit."""
-    best_item = None
+def select_best_candidate(query: str, items: list, get_titles, get_year, year: str | None = None):
+    """Return (item, score) of the best match; item is None without one.
+
+    get_titles returns every known title of an item (localized, original, ...).
+    """
+    best = None
     best_score = (0, 0, 0.0)
     for item in items:
-        cand_title = get_title(item)
-        if not cand_title:
-            continue
-        cand_year = get_year(item) if get_year else None
-        score = title_match_score(
-            query,
-            cand_title,
-            year=year,
-            res_year=cand_year,
-            strict_year=strict_year,
+        res_year = get_year(item)
+        score = max(
+            (title_match_score(query, t, year, res_year) for t in get_titles(item) if t),
+            default=(0, 0, 0.0),
         )
-        if score[0] > 0 and score > best_score:
-            best_score = score
-            best_item = item
-            if score[0] == 4 and (not year or score[1] == 2):
-                break
-    return best_item
+        # Results come by relevance, so the first of equals wins.
+        if score[0] and score > best_score:
+            best, best_score = item, score
+    return best, best_score
+
+
+_SERIES_TYPES = ("single_episode", "episode_range", "season_pack")
+
+
+def _real_episode_title(title: str | None) -> str | None:
+    """Drop placeholders such as "Episode 5" that databases use for unnamed episodes."""
+    if not title or re.match(r"(?i)^(?:episode|ep\.?)\s*#?[\d.]+$", title.strip()):
+        return None
+    return title.strip()
 
 
 @dataclass
@@ -258,27 +229,65 @@ class CanonicalMetadata:
     ott: str | None = None
     season: int | None = None
     episode: int | None = None
+    match: tuple[int, int, float] = (0, 0, 0.0)
 
 
-class KitsuProvider:
+class _JsonApi:
+    """GET with a per-task cache and a breaker for unreachable services.
+
+    One resolver serves every file of a task: without the breaker a dead
+    service would cost its full timeout again for each episode of a season.
+    """
+
+    NAME = ""
+    TIMEOUT = 10
+    MAX_FAILURES = 2
+
+    def __init__(self):
+        self._responses: dict = {}
+        self._failures = 0
+
+    async def _get_json(self, url: str, params: dict | None = None, headers: dict | None = None):
+        key = (url, tuple(sorted((params or {}).items())))
+        if key in self._responses:
+            return self._responses[key]
+        if self._failures >= self.MAX_FAILURES:
+            return None
+        try:
+            client = await get_client()
+            resp = await wait_for(
+                client.get(url=url, params=params, headers=headers, timeout=self.TIMEOUT),
+                self.TIMEOUT,
+            )
+            status = resp.status_code
+            data = resp.json() if status == 200 else None
+        except Exception as exc:
+            self._failures += 1
+            LOGGER.warning(f"{self.NAME} Smart Rename request failed: {str(exc) or repr(exc)}")
+            return None
+        if status in (401, 403):
+            LOGGER.warning(f"{self.NAME} refused the request (HTTP {status}), skipping it")
+            self._failures = self.MAX_FAILURES
+            return None
+        if status == 429 or status >= 500:
+            self._failures += 1
+            LOGGER.warning(f"{self.NAME} returned HTTP {status}")
+            return None
+        self._failures = 0
+        if len(self._responses) >= 50:
+            self._responses.clear()
+        self._responses[key] = data
+        return data
+
+
+class KitsuProvider(_JsonApi):
+    NAME = "Kitsu"
     KITSU_BASE = "https://kitsu.io/api/edge"
 
     async def _request(self, path: str, params: dict | None = None):
-        try:
-            client = await get_client()
-            headers = {
-                "Accept": "application/vnd.api+json",
-                "Content-Type": "application/vnd.api+json",
-            }
-            resp = await client.get(
-                timeout=10, url=f"{self.KITSU_BASE}{path}", params=params, headers=headers
-            )
-            if resp.status_code != 200:
-                return None
-            return resp.json()
-        except Exception as exc:
-            LOGGER.warning(f"Kitsu request failed: {exc}")
-            return None
+        return await self._get_json(
+            f"{self.KITSU_BASE}{path}", params, {"Accept": "application/vnd.api+json"}
+        )
 
     async def find_title(
         self,
@@ -286,56 +295,29 @@ class KitsuProvider:
         year: str | None = None,
         media_type: str | None = None,
     ) -> CanonicalMetadata | None:
-        params = {"filter[text]": title, "page[limit]": "5"}
-        data = await self._request("/anime", params)
-        if not data or "data" not in data or not data["data"]:
+        data = await self._request("/anime", {"filter[text]": title, "page[limit]": "5"})
+
+        def _year(item):
+            return (item["attributes"].get("startDate") or "")[:4] or None
+
+        def _titles(item):
+            attrs = item["attributes"]
+            return [attrs.get("canonicalTitle"), *(attrs.get("titles") or {}).values()]
+
+        item, score = select_best_candidate(
+            title, (data or {}).get("data") or [], _titles, _year, year
+        )
+        if not item:
             return None
-
-        best_match = None
-        for item in data["data"]:
-            attrs = item.get("attributes", {})
-            titles = attrs.get("titles", {})
-            canonical = (
-                attrs.get("canonicalTitle")
-                or titles.get("en")
-                or titles.get("en_jp")
-                or titles.get("ja_jp")
-            )
-
-            if not canonical:
-                continue
-
-            q_clean = title.strip().lower()
-            c_clean = canonical.strip().lower()
-            if q_clean == c_clean:
-                start_date = attrs.get("startDate") or ""
-                disp_year = start_date[:4] if len(start_date) >= 4 else year
-                item_id = str(item.get("id"))
-                return CanonicalMetadata(
-                    title=canonical,
-                    year=disp_year,
-                    series_title=canonical
-                    if media_type in ("single_episode", "episode_range", "season_pack")
-                    else None,
-                    provider="kitsu",
-                    provider_id=item_id,
-                )
-
-            if not best_match and is_title_similar(title, canonical):
-                start_date = attrs.get("startDate") or ""
-                disp_year = start_date[:4] if len(start_date) >= 4 else year
-                item_id = str(item.get("id"))
-                best_match = CanonicalMetadata(
-                    title=canonical,
-                    year=disp_year,
-                    series_title=canonical
-                    if media_type in ("single_episode", "episode_range", "season_pack")
-                    else None,
-                    provider="kitsu",
-                    provider_id=item_id,
-                )
-
-        return best_match
+        name = next(t for t in _titles(item) if t)
+        return CanonicalMetadata(
+            title=name,
+            year=_year(item) or year,
+            series_title=name if media_type in _SERIES_TYPES else None,
+            provider="kitsu",
+            provider_id=str(item.get("id")),
+            match=score,
+        )
 
     async def find_episode(
         self,
@@ -344,51 +326,54 @@ class KitsuProvider:
         episode: int,
         year: str | None = None,
     ) -> CanonicalMetadata | None:
-        anime_meta = await self.find_title(series_title, year=year, media_type="single_episode")
-        if not anime_meta or not anime_meta.provider_id:
-            return None
-
-        anime_id = anime_meta.provider_id
-        ep_data = await self._request(
-            f"/anime/{anime_id}/episodes",
-            params={"filter[number]": str(episode)},
+        meta = await self.find_title(series_title, year=year, media_type="single_episode")
+        # Kitsu lists every season as its own title, so this entry only knows
+        # the episodes of the first one.
+        if not meta or season != 1:
+            return meta
+        data = await self._request(
+            f"/anime/{meta.provider_id}/episodes",
+            {"filter[number]": str(episode)},
         )
-
-        ep_title = None
-        if ep_data and ep_data.get("data"):
-            ep_attrs = ep_data["data"][0].get("attributes", {})
-            ep_titles = ep_attrs.get("titles", {})
-            candidate = (
-                ep_attrs.get("canonicalTitle")
-                or ep_titles.get("en_us")
-                or ep_titles.get("en")
-                or ep_titles.get("en_jp")
+        if data and data.get("data"):
+            attrs = data["data"][0].get("attributes", {})
+            titles = attrs.get("titles") or {}
+            meta.episode_title = _real_episode_title(
+                attrs.get("canonicalTitle")
+                or titles.get("en_us")
+                or titles.get("en")
+                or titles.get("en_jp")
             )
-            if candidate and not re.match(r"(?i)^episode\s*\d+$", candidate.strip()):
-                ep_title = candidate
-
-        return CanonicalMetadata(
-            series_title=anime_meta.series_title,
-            year=anime_meta.year,
-            episode_title=ep_title,
-            provider="kitsu",
-            provider_id=anime_id,
-        )
+        return meta
 
 
-class CinemetaProvider:
+class CinemetaProvider(_JsonApi):
+    NAME = "Cinemeta"
     CINEMETA_BASE = "https://v3-cinemeta.strem.io"
 
     async def _request(self, path: str):
-        try:
-            client = await get_client()
-            resp = await client.get(timeout=10, url=f"{self.CINEMETA_BASE}{path}")
-            if resp.status_code != 200:
-                return None
-            return resp.json()
-        except Exception as exc:
-            LOGGER.warning(f"Cinemeta request failed: {exc}")
-            return None
+        return await self._get_json(f"{self.CINEMETA_BASE}{path}")
+
+    @staticmethod
+    def _year(item):
+        return str(item.get("releaseInfo") or item.get("year") or "")[:4] or None
+
+    @staticmethod
+    def _set_episode(result: CanonicalMetadata, videos: list, season: int, episode: int):
+        video = next(
+            (v for v in videos if v.get("season") == season and v.get("episode") == episode),
+            None,
+        )
+        if not video and season == 1:
+            # Absolute numbering ("One Piece - 1085") counts across the regular
+            # seasons; season 0 holds the specials.
+            regular = [v for v in videos if v.get("season")]
+            if 0 < episode <= len(regular):
+                video = regular[episode - 1]
+        if video:
+            result.season = video.get("season")
+            result.episode = video.get("episode")
+            result.episode_title = _real_episode_title(video.get("title") or video.get("name"))
 
     async def find_title(
         self,
@@ -397,47 +382,29 @@ class CinemetaProvider:
         media_type: str | None = None,
     ) -> CanonicalMetadata | None:
         stype = "movie" if media_type == "movie" else "series"
-        q_encoded = quote(title.strip())
-        data = await self._request(f"/catalog/{stype}/top/search={q_encoded}.json")
-        if not data or "metas" not in data or not data["metas"]:
-            return None
-
-        def _cinemeta_year(it):
-            val = it.get("releaseInfo") or it.get("year")
-            return str(val)[:4] if val else None
-
-        best_item = _select_best_candidate(
-            title,
-            data["metas"],
-            lambda it: it.get("name"),
-            _cinemeta_year,
-            year=year,
-            strict_year=(media_type == "movie"),
-        )
-        if not best_item and (base_q := _strip_part_one_tail(title)):
-            fallback_data = await self._request(f"/catalog/{stype}/top/search={quote(base_q)}.json")
-            if fallback_data and fallback_data.get("metas"):
-                best_item = _select_best_candidate(
-                    title,
-                    fallback_data["metas"],
-                    lambda it: it.get("name"),
-                    _cinemeta_year,
-                    year=year,
-                    strict_year=(media_type == "movie"),
-                )
-        if best_item:
-            item_name = best_item.get("name")
-            item_year = _cinemeta_year(best_item) or year
-            return CanonicalMetadata(
-                title=item_name,
-                year=item_year,
-                series_title=item_name
-                if media_type in ("single_episode", "episode_range", "season_pack")
-                else None,
-                provider="cinemeta",
-                provider_id=best_item.get("id"),
+        queries = [title]
+        if base := _strip_part_one_tail(title):
+            queries.append(base)
+        for query in queries:
+            data = await self._request(
+                f"/catalog/{stype}/top/search={quote(query.strip(), safe='')}.json"
             )
-
+            item, score = select_best_candidate(
+                title,
+                (data or {}).get("metas") or [],
+                lambda it: [it.get("name")],
+                self._year,
+                year,
+            )
+            if item:
+                return CanonicalMetadata(
+                    title=item["name"],
+                    year=self._year(item) or year,
+                    series_title=item["name"] if media_type in _SERIES_TYPES else None,
+                    provider="cinemeta",
+                    provider_id=item.get("id"),
+                    match=score,
+                )
         return None
 
     async def find_episode(
@@ -448,44 +415,11 @@ class CinemetaProvider:
         year: str | None = None,
     ) -> CanonicalMetadata | None:
         meta = await self.find_title(series_title, year=year, media_type="single_episode")
-        if not meta or not meta.provider_id:
-            return None
-
-        detail = await self._request(f"/meta/series/{meta.provider_id}.json")
-        ep_title = None
-        mapped_season = None
-        mapped_ep = None
-
-        if detail and "meta" in detail:
-            videos = detail["meta"].get("videos", [])
-            for vid in videos:
-                if vid.get("season") == season and vid.get("episode") == episode:
-                    candidate = vid.get("title") or vid.get("name")
-                    if candidate and not re.match(r"(?i)^episode\s*\d+$", candidate.strip()):
-                        ep_title = candidate
-                    mapped_season = vid.get("season")
-                    mapped_ep = vid.get("episode")
-                    break
-
-            if not ep_title and episode > 20:
-                for idx, vid in enumerate(videos):
-                    if vid.get("number") == episode or (idx + 1) == episode:
-                        candidate = vid.get("title") or vid.get("name")
-                        if candidate and not re.match(r"(?i)^episode\s*\d+$", candidate.strip()):
-                            ep_title = candidate
-                        mapped_season = vid.get("season")
-                        mapped_ep = vid.get("episode")
-                        break
-
-        return CanonicalMetadata(
-            series_title=meta.series_title,
-            year=meta.year,
-            episode_title=ep_title,
-            season=mapped_season,
-            episode=mapped_ep,
-            provider="cinemeta",
-            provider_id=meta.provider_id,
-        )
+        if meta and meta.provider_id:
+            detail = await self._request(f"/meta/series/{meta.provider_id}.json")
+            videos = ((detail or {}).get("meta") or {}).get("videos") or []
+            self._set_episode(meta, videos, season, episode)
+        return meta
 
     async def get_by_imdb_id(
         self,
@@ -494,178 +428,110 @@ class CinemetaProvider:
         season: int | None = None,
         episode: int | None = None,
     ) -> CanonicalMetadata | None:
-        is_series = season is not None or media_type in (
-            "single_episode",
-            "episode_range",
-            "season_pack",
-        )
-        types_to_try = ["series", "movie"] if is_series else ["movie", "series"]
-
-        for stype in types_to_try:
+        # Series first: the movie endpoint answers a series id with an unrelated
+        # movie, while the series endpoint is empty for movies.
+        for stype in ("series", "movie"):
             detail = await self._request(f"/meta/{stype}/{imdb_id}.json")
-            meta = detail.get("meta") if detail else None
-            if not meta or not meta.get("name"):
+            meta = (detail or {}).get("meta") or {}
+            if not meta.get("name"):
                 continue
-
             name = meta["name"]
-            rel_info = meta.get("releaseInfo") or meta.get("year")
-            disp_year = str(rel_info)[:4] if rel_info else None
-            ep_title = None
-            mapped_season = None
-            mapped_ep = None
-
-            if stype == "series" and season is not None and episode is not None:
-                videos = meta.get("videos", [])
-                for vid in videos:
-                    if vid.get("season") == season and vid.get("episode") == episode:
-                        candidate = vid.get("title") or vid.get("name")
-                        if candidate and not re.match(r"(?i)^episode\s*\d+$", candidate.strip()):
-                            ep_title = candidate
-                        mapped_season = vid.get("season")
-                        mapped_ep = vid.get("episode")
-                        break
-
-                if not ep_title and episode > 20:
-                    for idx, vid in enumerate(videos):
-                        if vid.get("number") == episode or (idx + 1) == episode:
-                            candidate = vid.get("title") or vid.get("name")
-                            if candidate and not re.match(
-                                r"(?i)^episode\s*\d+$", candidate.strip()
-                            ):
-                                ep_title = candidate
-                            mapped_season = vid.get("season")
-                            mapped_ep = vid.get("episode")
-                            break
-
-            return CanonicalMetadata(
+            result = CanonicalMetadata(
                 title=name,
-                year=disp_year,
+                year=self._year(meta),
                 series_title=name if stype == "series" else None,
-                episode_title=ep_title,
-                season=mapped_season,
-                episode=mapped_ep,
                 provider="cinemeta",
                 provider_id=imdb_id,
             )
-
+            if stype == "series" and season is not None and episode is not None:
+                self._set_episode(result, meta.get("videos") or [], season, episode)
+            return result
         return None
 
 
 class TVDBProvider:
     """Uses Cinemeta TVDB catalogue and lookup endpoints as TVDB proxy."""
 
-    async def find_title(
-        self,
-        title: str,
-        year: str | None = None,
-        media_type: str | None = None,
-    ) -> CanonicalMetadata | None:
-        cinemeta = CinemetaProvider()
-        res = await cinemeta.find_title(title, year=year, media_type=media_type)
+    def __init__(self, cinemeta: CinemetaProvider | None = None):
+        self.cinemeta = cinemeta or CinemetaProvider()
+
+    async def find_title(self, title, year=None, media_type=None) -> CanonicalMetadata | None:
+        res = await self.cinemeta.find_title(title, year=year, media_type=media_type)
         if res:
             res.provider = "tvdb"
         return res
 
     async def find_episode(
-        self,
-        series_title: str,
-        season: int,
-        episode: int,
-        year: str | None = None,
+        self, series_title, season, episode, year=None
     ) -> CanonicalMetadata | None:
-        cinemeta = CinemetaProvider()
-        res = await cinemeta.find_episode(series_title, season=season, episode=episode, year=year)
+        res = await self.cinemeta.find_episode(series_title, season, episode, year=year)
         if res:
             res.provider = "tvdb"
         return res
 
 
 class IMDbProvider:
+    # imdbio is blocking and sets no timeout of its own.
+    TIMEOUT = 20
+
+    def __init__(self):
+        self._down = False
+
+    async def _call(self, func, *args):
+        if self._down:
+            return None
+        try:
+            return await wait_for(sync_to_async(func, *args), self.TIMEOUT)
+        except Exception as exc:
+            # Blocked or unreachable: every further call would cost as much.
+            self._down = True
+            LOGGER.warning(f"IMDb Smart Rename lookup failed: {str(exc) or repr(exc)}")
+            return None
+
     async def find_title(
         self,
         title: str,
         year: str | None = None,
         media_type: str | None = None,
     ) -> CanonicalMetadata | None:
-        def lookup():
-            try:
-                from imdbio import get_movie, search_title
-            except ImportError:
-                return None
+        from imdbio import search_title
 
-            clean_q = title.strip().lower()
-            if not clean_q:
-                return None
-
-            res = search_title(clean_q)
-            results = getattr(res, "titles", []) or []
-            if not results:
-                return None
-
-            if year:
-                matched_year = [
-                    item for item in results if str(getattr(item, "year", "") or "") == str(year)
-                ]
-                if matched_year:
-                    results = matched_year
-
-            if media_type == "movie":
-                preferred = [item for item in results if getattr(item, "kind", None) == "movie"]
-            elif media_type in ("single_episode", "episode_range", "season_pack"):
-                preferred = [
-                    item
-                    for item in results
-                    if getattr(item, "kind", None) in ("tvSeries", "tvMiniSeries", "tvShow")
-                ]
-            else:
-                preferred = [
-                    item
-                    for item in results
-                    if getattr(item, "kind", None) in ("movie", "tvSeries", "tvMiniSeries")
-                ]
-
-            targets = preferred or results
-            target = _select_best_candidate(
-                title,
-                targets,
-                lambda it: getattr(it, "title", None),
-                lambda it: str(getattr(it, "year", "") or "") or None,
-                year=year,
-                strict_year=(media_type == "movie"),
-            )
-
-            if not target:
-                return None
-
-            item_id = getattr(target, "id", None)
-            if not item_id:
-                return None
-
-            m = get_movie(item_id)
-            if not m:
-                return None
-
-            disp_title = getattr(m, "title", None) or getattr(target, "title", None)
-            if not disp_title or not is_title_similar(title, disp_title):
-                return None
-
-            disp_year = str(getattr(m, "year", None) or getattr(target, "year", None) or "") or None
-
-            return CanonicalMetadata(
-                title=disp_title,
-                year=disp_year,
-                series_title=disp_title
-                if media_type in ("single_episode", "episode_range", "season_pack")
-                else None,
-                provider="imdb",
-                provider_id=f"tt{item_id}",
-            )
-
-        try:
-            return await sync_to_async(lookup)
-        except Exception as exc:
-            LOGGER.warning(f"IMDb Smart Rename lookup failed: {exc}")
+        if media_type == "movie":
+            kinds = {"movie", "tvMovie", "video"}
+        else:
+            kinds = {"tvSeries", "tvMiniSeries"}
+        found = await self._call(search_title, title.strip().lower())
+        item, score = select_best_candidate(
+            title,
+            [t for t in getattr(found, "titles", None) or [] if t.kind in kinds],
+            lambda it: [it.title_localized, it.title],
+            lambda it: it.year,
+            year,
+        )
+        if not item:
             return None
+        name = item.title_localized or item.title
+        return CanonicalMetadata(
+            title=name,
+            year=str(item.year) if item.year else None,
+            series_title=name if media_type in _SERIES_TYPES else None,
+            provider="imdb",
+            provider_id=f"tt{item.id}",
+            match=score,
+        )
+
+    async def _episode_title(self, imdb_id: str, season: int, episode: int) -> str | None:
+        from imdbio import get_season_episodes
+
+        listing = await self._call(get_season_episodes, imdb_id, season)
+        return next(
+            (
+                _real_episode_title(ep.title)
+                for ep in getattr(listing, "episodes", None) or []
+                if ep.episode == episode
+            ),
+            None,
+        )
 
     async def find_episode(
         self,
@@ -674,77 +540,10 @@ class IMDbProvider:
         episode: int,
         year: str | None = None,
     ) -> CanonicalMetadata | None:
-        def lookup():
-            try:
-                from imdbio import get_movie, search_title
-            except ImportError:
-                return None
-
-            clean_q = series_title.strip().lower()
-            if not clean_q:
-                return None
-
-            res = search_title(clean_q)
-            results = getattr(res, "titles", []) or []
-            if not results:
-                return None
-
-            if year:
-                matched_year = [
-                    item for item in results if str(getattr(item, "year", "") or "") == str(year)
-                ]
-                if matched_year:
-                    results = matched_year
-
-            series_matches = [
-                item
-                for item in results
-                if getattr(item, "kind", None) in ("tvSeries", "tvMiniSeries", "tvShow")
-            ] or results
-
-            target = _select_best_candidate(
-                series_title,
-                series_matches,
-                lambda it: getattr(it, "title", None),
-                lambda it: str(getattr(it, "year", "") or "") or None,
-                year=year,
-            )
-
-            if not target:
-                return None
-
-            series_id = getattr(target, "id", None)
-            if not series_id:
-                return None
-
-            s_obj = get_movie(series_id)
-            series_disp = getattr(s_obj, "title", None) if s_obj else getattr(target, "title", None)
-
-            if not series_disp or not is_title_similar(series_title, series_disp):
-                return None
-
-            ep_title = None
-            if s_obj and hasattr(s_obj, "episodes"):
-                with suppress(Exception):
-                    episodes_data = getattr(s_obj, "episodes", None)
-                    if episodes_data:
-                        se_eps = episodes_data.get(season, {})
-                        ep_obj = se_eps.get(episode)
-                        if ep_obj:
-                            ep_title = getattr(ep_obj, "title", None)
-
-            return CanonicalMetadata(
-                series_title=series_disp,
-                episode_title=ep_title,
-                provider="imdb",
-                provider_id=f"tt{series_id}",
-            )
-
-        try:
-            return await sync_to_async(lookup)
-        except Exception as exc:
-            LOGGER.warning(f"IMDb episode lookup failed: {exc}")
-            return None
+        meta = await self.find_title(series_title, year=year, media_type="single_episode")
+        if meta:
+            meta.episode_title = await self._episode_title(meta.provider_id, season, episode)
+        return meta
 
     async def get_by_imdb_id(
         self,
@@ -753,55 +552,39 @@ class IMDbProvider:
         season: int | None = None,
         episode: int | None = None,
     ) -> CanonicalMetadata | None:
-        def lookup():
-            try:
-                from imdbio import get_movie
-            except ImportError:
-                return None
+        from imdbio import get_movie
 
-            numeric_id = imdb_id[2:] if imdb_id.lower().startswith("tt") else imdb_id
-            m = get_movie(numeric_id)
-            if not m:
-                return None
-
-            disp_title = getattr(m, "title", None)
-            if not disp_title:
-                return None
-            disp_year = str(getattr(m, "year", None) or "") or None
-            is_series = (
-                season is not None
-                or media_type in ("single_episode", "episode_range", "season_pack")
-                or (hasattr(m, "is_series") and m.is_series())
-            )
-            ep_title = None
-            if is_series and season is not None and episode is not None and hasattr(m, "episodes"):
-                with suppress(Exception):
-                    episodes_data = getattr(m, "episodes", None)
-                    if episodes_data:
-                        ep_obj = episodes_data.get(season, {}).get(episode)
-                        if ep_obj:
-                            ep_title = getattr(ep_obj, "title", None)
-
-            return CanonicalMetadata(
-                title=disp_title,
-                year=disp_year,
-                series_title=disp_title if is_series else None,
-                episode_title=ep_title,
-                provider="imdb",
-                provider_id=imdb_id,
-            )
-
-        try:
-            return await sync_to_async(lookup)
-        except Exception as exc:
-            LOGGER.warning(f"IMDb direct ID lookup failed for {imdb_id}: {exc}")
+        item = await self._call(get_movie, imdb_id)
+        if not item or not item.title:
             return None
+        is_series = item.is_series()
+        ep_title = None
+        if is_series and season is not None and episode is not None:
+            ep_title = await self._episode_title(imdb_id, season, episode)
+        return CanonicalMetadata(
+            title=item.title,
+            year=str(item.year) if item.year else None,
+            series_title=item.title if is_series else None,
+            episode_title=ep_title,
+            provider="imdb",
+            provider_id=imdb_id,
+        )
 
 
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 
 
-class TMDbProvider:
+class TMDbProvider(_JsonApi):
+    NAME = "TMDb"
+
+    @staticmethod
+    def _titles(item):
+        return [item.get(k) for k in ("title", "name", "original_title", "original_name")]
+
+    @staticmethod
+    def _year(item):
+        return (item.get("release_date") or item.get("first_air_date") or "")[:4] or None
+
     async def _request(self, path: str, params: dict | None = None):
         token = str(Config.TMDB_ACCESS_TOKEN or "").strip()
         if not token:
@@ -815,20 +598,7 @@ class TMDbProvider:
         else:
             headers["Authorization"] = f"Bearer {token}"
 
-        try:
-            client = await get_client()
-            resp = await client.get(
-                timeout=15,
-                url=f"{TMDB_API_BASE}{path}",
-                params=params,
-                headers=headers,
-            )
-            if resp.status_code != 200:
-                return None
-            return resp.json()
-        except Exception as exc:
-            LOGGER.warning(f"TMDb Smart Rename request failed: {exc}")
-            return None
+        return await self._get_json(f"{TMDB_API_BASE}{path}", params, headers)
 
     async def find_title(
         self,
@@ -843,66 +613,34 @@ class TMDbProvider:
             "/search/movie"
             if media_type == "movie"
             else "/search/tv"
-            if media_type in ("single_episode", "episode_range", "season_pack")
+            if media_type in _SERIES_TYPES
             else "/search/multi"
         )
+        # No year filter: it is exact, and the scoring allows for one year off.
         params = {"query": title, "include_adult": "false", "language": "en-US"}
-        if year and media_type == "movie":
-            params["year"] = str(year)
-        elif year and media_type != "movie":
-            params["first_air_date_year"] = str(year)
 
-        def _tmdb_title(r):
-            return (
-                r.get("title") or r.get("name") or r.get("original_title") or r.get("original_name")
-            )
-
-        def _tmdb_year(r):
-            rel = r.get("release_date") or r.get("first_air_date") or ""
-            return rel[:4] if len(rel) >= 4 else None
-
+        queries = [title]
+        if base := _strip_part_one_tail(title):
+            queries.append(base)
         item = None
-        queries_to_try = [title]
-        if base_q := _strip_part_one_tail(title):
-            queries_to_try.append(base_q)
-
-        for q in queries_to_try:
-            data = await self._request(endpoint, dict(params, query=q))
-            results = [
-                r
-                for r in (data.get("results", []) if data else [])
-                if r.get("media_type") != "person"
-            ]
-            if results:
-                item = _select_best_candidate(
-                    title,
-                    results,
-                    _tmdb_title,
-                    _tmdb_year,
-                    year=year,
-                    strict_year=(media_type == "movie"),
-                )
-                if item:
-                    break
-
+        for query in queries:
+            data = await self._request(endpoint, dict(params, query=query))
+            item, score = select_best_candidate(
+                title,
+                [r for r in (data or {}).get("results") or [] if r.get("media_type") != "person"],
+                self._titles,
+                self._year,
+                year,
+            )
+            if item:
+                break
         if not item:
             return None
 
-        disp_title = (
-            item.get("title")
-            or item.get("name")
-            or item.get("original_title")
-            or item.get("original_name")
-        )
-        rel_date = item.get("release_date") or item.get("first_air_date") or ""
-        disp_year = rel_date[:4] if len(rel_date) >= 4 else None
+        disp_title = next(t for t in self._titles(item) if t)
 
         networks = None
-        if item.get("media_type") == "tv" or media_type in (
-            "single_episode",
-            "episode_range",
-            "season_pack",
-        ):
+        if item.get("media_type") == "tv" or media_type in _SERIES_TYPES:
             tv_details = await self._request(f"/tv/{item['id']}")
             if tv_details and tv_details.get("networks"):
                 nets = [n.get("name") for n in tv_details.get("networks", []) if n.get("name")]
@@ -911,13 +649,12 @@ class TMDbProvider:
 
         return CanonicalMetadata(
             title=disp_title,
-            year=disp_year,
-            series_title=disp_title
-            if media_type in ("single_episode", "episode_range", "season_pack")
-            else None,
+            year=self._year(item),
+            series_title=disp_title if media_type in _SERIES_TYPES else None,
             provider="tmdb",
             provider_id=str(item.get("id")),
             ott=networks,
+            match=score,
         )
 
     async def find_episode(
@@ -930,42 +667,25 @@ class TMDbProvider:
         if not str(Config.TMDB_ACCESS_TOKEN or "").strip():
             return None
 
-        params = {"query": series_title, "include_adult": "false", "language": "en-US"}
-        if year:
-            params["first_air_date_year"] = str(year)
-
-        search_data = await self._request("/search/tv", params)
-        if not search_data or not search_data.get("results"):
-            return None
-
-        def _tmdb_tv_year(r):
-            rel = r.get("first_air_date") or ""
-            return rel[:4] if len(rel) >= 4 else None
-
-        tv_item = _select_best_candidate(
-            series_title,
-            search_data["results"],
-            lambda r: r.get("name") or r.get("original_name"),
-            _tmdb_tv_year,
-            year=year,
+        data = await self._request(
+            "/search/tv",
+            {"query": series_title, "include_adult": "false", "language": "en-US"},
         )
-
+        tv_item, score = select_best_candidate(
+            series_title, (data or {}).get("results") or [], self._titles, self._year, year
+        )
         if not tv_item:
             return None
 
         tv_id = tv_item["id"]
-        series_disp = tv_item.get("name") or tv_item.get("original_name")
-
         ep_data = await self._request(f"/tv/{tv_id}/season/{season}/episode/{episode}")
-        ep_title = None
-        if ep_data and ep_data.get("name"):
-            ep_title = ep_data.get("name")
-
         return CanonicalMetadata(
-            series_title=series_disp,
-            episode_title=ep_title,
+            series_title=next(t for t in self._titles(tv_item) if t),
+            year=self._year(tv_item),
+            episode_title=_real_episode_title((ep_data or {}).get("name")),
             provider="tmdb",
             provider_id=str(tv_id),
+            match=score,
         )
 
     async def get_external_imdb_id(
@@ -1004,11 +724,7 @@ class TMDbProvider:
         if not str(Config.TMDB_ACCESS_TOKEN or "").strip():
             return None
 
-        prefer_tv = season is not None or media_type in (
-            "single_episode",
-            "episode_range",
-            "season_pack",
-        )
+        prefer_tv = season is not None or media_type in _SERIES_TYPES
         kinds = (
             [media_kind]
             if media_kind in ("movie", "tv")
@@ -1043,8 +759,7 @@ class TMDbProvider:
                     f"/tv/{tmdb_id}/season/{season}/episode/{episode}",
                     {"language": "en-US"},
                 )
-                if ep_data and ep_data.get("name"):
-                    ep_title = ep_data.get("name")
+                ep_title = _real_episode_title((ep_data or {}).get("name"))
 
             return CanonicalMetadata(
                 title=disp_title,
@@ -1075,11 +790,7 @@ class TMDbProvider:
         if not data or not isinstance(data, dict):
             return None
 
-        prefer_tv = season is not None or media_type in (
-            "single_episode",
-            "episode_range",
-            "season_pack",
-        )
+        prefer_tv = season is not None or media_type in _SERIES_TYPES
         tv_results = data.get("tv_results") or []
         movie_results = data.get("movie_results") or []
 
@@ -1117,37 +828,20 @@ class TMDbProvider:
 class CanonicalMetadataResolver:
     def __init__(self):
         self.kitsu = KitsuProvider()
-        self.tvdb = TVDBProvider()
         self.tmdb = TMDbProvider()
         self.imdb = IMDbProvider()
         self.cinemeta = CinemetaProvider()
-        self.cache: dict[tuple, CanonicalMetadata] = {}
+        self.tvdb = TVDBProvider(self.cinemeta)
+        self.cache: dict[tuple, CanonicalMetadata | None] = {}
 
     def _get_provider_chain(self, media_type: str | None, is_anime: bool = False) -> list:
         has_tmdb = bool(str(Config.TMDB_ACCESS_TOKEN or "").strip())
 
-        if is_anime:
-            # 🇯🇵 Anime: Kitsu > TVDB > TMDB (if token) > IMDb > Cinemeta
-            chain = [self.kitsu, self.tvdb]
-            if has_tmdb:
-                chain.append(self.tmdb)
-            chain.extend([self.imdb, self.cinemeta])
-            return chain
-
+        tmdb = [self.tmdb] if has_tmdb else []
         if media_type == "movie":
-            # 🎬 Movies: TMDB (if token) > IMDb > Cinemeta
-            chain = []
-            if has_tmdb:
-                chain.append(self.tmdb)
-            chain.extend([self.imdb, self.cinemeta])
-            return chain
-
-        # 📺 Series: TVDB > TMDB (if token) > IMDb > Cinemeta
-        chain = [self.tvdb]
-        if has_tmdb:
-            chain.append(self.tmdb)
-        chain.extend([self.imdb, self.cinemeta])
-        return chain
+            return [*tmdb, self.imdb, self.cinemeta]
+        # TVDB data comes from Cinemeta, so Cinemeta is not asked again.
+        return [*([self.kitsu] if is_anime else []), self.tvdb, *tmdb, self.imdb]
 
     async def resolve_title(
         self,
@@ -1168,28 +862,19 @@ class CanonicalMetadataResolver:
 
         providers = self._get_provider_chain(media_type, is_anime)
         res = None
-        best_score = (0, 0, 0.0)
         for provider in providers:
             cand = await provider.find_title(title, year, media_type)
-            if cand and cand.title:
-                score = title_match_score(
-                    title,
-                    cand.title,
-                    year=year,
-                    res_year=cand.year,
-                    strict_year=(media_type == "movie"),
-                )
-                if not res or score > best_score:
-                    res = cand
-                    best_score = score
-                    if score[0] >= 3 and (not year or score[1] == 2):
-                        break
-
-        if res:
-            if len(self.cache) > 200:
-                self.cache.clear()
-            self.cache[cache_key] = res
+            if cand and (not res or cand.match > res.match):
+                res = cand
+            if res and res.match[0] >= 3 and (not year or res.match[1] == 2):
+                break
+        self._remember(cache_key, res)
         return res
+
+    def _remember(self, key: tuple, value: CanonicalMetadata | None):
+        if len(self.cache) >= 200:
+            self.cache.clear()
+        self.cache[key] = value
 
     async def resolve_episode(
         self,
@@ -1212,48 +897,23 @@ class CanonicalMetadataResolver:
 
         providers = self._get_provider_chain("single_episode", is_anime)
         res = None
-        best_score = (0, 0, 0.0)
         for provider in providers:
-            cand = await provider.find_episode(series_title, season, episode, year)
-            if not cand or not cand.series_title:
-                continue
-
-            cand_score = title_match_score(
-                series_title, cand.series_title, year=year, res_year=cand.year
+            # Kitsu's year keeps "One Piece" the anime, not the live-action remake.
+            cand = await provider.find_episode(
+                series_title, season, episode, year or (res.year if res else None)
             )
-            if not res:
+            if not cand:
+                continue
+            if not res or cand.match[:2] > res.match[:2]:
                 res = cand
-                best_score = cand_score
-            else:
-                if cand_score > best_score and (cand.episode_title or not res.episode_title):
-                    res = cand
-                    best_score = cand_score
-                elif (
-                    cand.episode_title
-                    and not res.episode_title
-                    and is_title_similar(res.series_title, cand.series_title)
-                ):
-                    res.episode_title = cand.episode_title
-                    if (
-                        cand.season is not None
-                        and cand.episode is not None
-                        and (res.season is None or res.episode is None)
-                    ):
-                        res.season = cand.season
-                        res.episode = cand.episode
-
-            if (
-                res.episode_title
-                and res.season is not None
-                and res.episode is not None
-                and best_score[0] >= 3
-            ):
+            elif _normalize_title(res.series_title) == _normalize_title(cand.series_title):
+                # Same show: fill in what the better match did not know.
+                res.episode_title = res.episode_title or cand.episode_title
+                if res.season is None:
+                    res.season, res.episode = cand.season, cand.episode
+            if res.episode_title and res.season is not None and res.match[0] >= 3:
                 break
-
-        if res:
-            if len(self.cache) > 200:
-                self.cache.clear()
-            self.cache[cache_key] = res
+        self._remember(cache_key, res)
         return res
 
     async def resolve_media_id_info(
@@ -1291,11 +951,7 @@ class CanonicalMetadataResolver:
         episode: int | None = None,
     ) -> CanonicalMetadata | None:
         """Resolve canonical metadata directly from an explicit IMDb/TMDb ID or URL."""
-        prefer_tv = season is not None or media_type in (
-            "single_episode",
-            "episode_range",
-            "season_pack",
-        )
+        prefer_tv = season is not None or media_type in _SERIES_TYPES
         info = await self.resolve_media_id_info(raw_id, prefer_tv=prefer_tv)
         if not info:
             return None
@@ -1340,8 +996,5 @@ class CanonicalMetadataResolver:
                 episode=episode,
             )
 
-        if res:
-            if len(self.cache) > 200:
-                self.cache.clear()
-            self.cache[cache_key] = res
+        self._remember(cache_key, res)
         return res

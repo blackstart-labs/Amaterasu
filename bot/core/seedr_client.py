@@ -2,12 +2,22 @@ from json import dumps
 
 from niquests import AsyncSession
 
-from .. import LOGGER
+from .. import LOGGER, user_data
 from .config_manager import Config
 
 TOKEN_URL = "https://www.seedr.cc/oauth_test/token.php"  # noqa: S105
 RESOURCE_URL = "https://www.seedr.cc/oauth_test/resource.php"
 CLIENT_ID = "seedr_chrome"
+
+
+def seedr_creds(user_id):
+    """Credentials of one account: never an email with another's password."""
+    user_dict = user_data.get(user_id, {})
+    email = user_dict.get("SEEDR_EMAIL")
+    password = user_dict.get("SEEDR_PASSWORD")
+    if email and password:
+        return email, password
+    return Config.SEEDR_EMAIL, Config.SEEDR_PASSWORD
 
 
 class SeedrClient:
@@ -169,9 +179,9 @@ class SeedrClient:
         return result["url"]
 
     async def delete(self, item_type, item_id):
-        return await self._api(
-            "delete", {"delete_arr": dumps([{"type": item_type, "id": item_id}])}
+        result = await self._api(
+            "delete", {"delete_arr": dumps([{"type": item_type, "id": int(item_id)}])}
         )
-
-
-seedr = SeedrClient()
+        if result.get("error") or result.get("result") is False:
+            raise ValueError(f"Seedr delete failed: {result.get('error') or result}")
+        return result

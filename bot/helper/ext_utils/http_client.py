@@ -19,11 +19,13 @@ Usage:
         return resp.json()
 """
 
-from logging import getLogger
+from logging import WARNING, getLogger
 
 from httpx import AsyncClient, Limits, Timeout
 
 LOGGER = getLogger(__name__)
+# httpx logs every request URL at INFO, including api_key parameters.
+getLogger("httpx").setLevel(WARNING)
 
 # Singleton — created lazily on first use (so we don't create it at
 # import time, which would fail if httpx isn't installed yet during

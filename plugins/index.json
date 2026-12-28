@@ -1,11 +1,11 @@
 {
   "$schema": "https://raw.githubusercontent.com/its-niloy/Amaterasu/main/plugins/index.schema.json",
-  "updated": "2026-12-04",
+  "updated": "2026-12-28",
   "plugins": [
     {
       "id": "anilist",
       "name": "AniList",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Amaterasu",
       "description": "Search AniList for anime, characters and manga",
       "tags": [
@@ -18,7 +18,7 @@
     {
       "id": "mydramalist",
       "name": "MyDramaList",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Amaterasu",
       "description": "Search MyDramaList for dramas and movies",
       "tags": [

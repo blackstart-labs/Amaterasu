@@ -70,7 +70,18 @@ async def bot_help(_, message):
                 )
             return
     # No query — show full help
-    await send_message(message, help_string)
+    for page in _help_pages(help_string):
+        await send_message(message, page)
+
+
+def _help_pages(text, limit=3900):
+    """Split between commands; one Telegram message holds 4096 characters."""
+    pages = [""]
+    for line in text.split("\n"):
+        if len(pages[-1]) + len(line) + 1 > limit:
+            pages.append("")
+        pages[-1] += f"{line}\n"
+    return pages
 
 
 def _fuzzy_search_command(query):

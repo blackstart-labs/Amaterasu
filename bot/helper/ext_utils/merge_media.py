@@ -14,8 +14,24 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from secrets import token_hex
 
+from langcodes import Language
+from langcodes import find as find_language
+
 from .merge_fonts import namespace_font
-from .merge_subtitles import join_documents, read_document, rename_fonts
+from .merge_order import episode_sort_key
+from .merge_subtitles import (
+    clip_document,
+    conform_document,
+    join_documents,
+    read_document,
+    rename_fonts,
+    repair_srt,
+)
+
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+_SUBTITLE_ROLES = {"forced", "signs", "sdh", "cc", "hi"}
+# Subtitle codecs Matroska stores as they are; others are converted or left out.
+_MATROSKA_SUBTITLES = {"subrip", "ass", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle"}
 
 
 def _mkvmerge_binary():
@@ -95,7 +111,36 @@ def _font_names(data, *, offset=0):
     }
 
 
-async def _run(arguments, listener, *, timeout=12 * 60 * 60):
+def _note(listener, text):
+    """Remember something the user must be told once the merge completes."""
+    notes = getattr(listener, "merge_notes", None)
+    if notes is None:
+        notes = listener.merge_notes = []
+    if text not in notes:
+        notes.append(text)
+
+
+def _progress(listener, low, high, *, path=None, total=0, log=None, seconds=0):
+    """Report a stage from its output size, or from an FFmpeg progress file."""
+    report = getattr(listener, "merge_progress", None)
+    if report is None:
+        return None
+
+    def update():
+        done = 0
+        with suppress(OSError, ValueError, IndexError):
+            if log:
+                with open(log, "rb") as file_:
+                    file_.seek(max(0, os.path.getsize(log) - 2048))
+                    done = int(file_.read().rsplit(b"out_time_us=", 1)[1].split()[0]) / 1_000_000 / float(seconds)
+            else:
+                done = os.path.getsize(path) / total
+        report(low + (high - low) * min(1, max(0, done)))
+
+    return update
+
+
+async def _run(arguments, listener, *, timeout=12 * 60 * 60, progress=None):
     if listener.is_cancelled:
         return -1, "Merge was cancelled."
     process = await asyncio.create_subprocess_exec(
@@ -124,6 +169,8 @@ async def _run(arguments, listener, *, timeout=12 * 60 * 60):
                 await asyncio.wait_for(asyncio.shield(communication), 1)
             except TimeoutError:
                 elapsed += 1
+                if progress:
+                    progress()
         stdout, stderr = await communication
         # Inspection commands write their machine-readable payload to stdout.
         # Tools may also emit harmless warnings on stderr while succeeding;
@@ -147,7 +194,8 @@ async def _run(arguments, listener, *, timeout=12 * 60 * 60):
 
 
 async def _json_command(arguments, listener):
-    code, output = await _run(arguments, listener, timeout=120)
+    # Listing packets reads the whole file, which can take long on a slow disk.
+    code, output = await _run(arguments, listener, timeout=3 * 60 * 60)
     if code:
         raise ValueError(output or f"Media inspection failed (exit {code}).")
     try:
@@ -165,13 +213,83 @@ def _av_identity(layout, *, allow_video_headers=False):
         "codec_id", "codec_private_data", "pixel_dimensions",
         "display_dimensions", "audio_sampling_frequency", "audio_channels",
     )
-    return [
-        (track.get("type"), tuple(
-            None if allow_video_headers and track.get("type") == "video" and field == "codec_private_data"
-            and (track.get("properties") or {}).get("codec_id") in {"V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC"}
-            else (track.get("properties") or {}).get(field) for field in fields))
-        for track in layout
-    ]
+    def value(track, field):
+        properties = track.get("properties") or {}
+        codec = str(properties.get("codec_id") or "")
+        if field == "codec_private_data":
+            if allow_video_headers and codec in {"V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_AV1"}:
+                return None
+            # These headers also hold per-file details such as checksums and encoder delay.
+            if codec in {"A_FLAC", "A_OPUS"} or codec.startswith("A_AAC"):
+                return None
+        return properties.get(field)
+
+    return [(track.get("type"), tuple(value(track, field) for field in fields)) for track in layout]
+
+
+def _same_format(first, second):
+    """Compare what both files report; MP4 leaves out several Matroska properties."""
+    return all(
+        left == right or left is None or right is None
+        for (_, before), (_, after) in zip(
+            _av_identity(first, allow_video_headers=True), _av_identity(second, allow_video_headers=True), strict=True)
+        for left, right in zip(before, after, strict=True)
+    )
+
+
+def _av_streams(probe):
+    return [stream for stream in probe.get("streams") or []
+            if stream.get("codec_type") in {"video", "audio"}
+            and not (stream.get("disposition") or {}).get("attached_pic")]
+
+
+def _tag(stream, key):
+    value = str((stream.get("tags") or {}).get(key) or "")
+    return "" if key == "language" and value.casefold() == "und" else value
+
+
+def pair_streams(wanted, available):
+    """Pair each wanted track with one of the same type, by language and title before position."""
+    rest = list(available)
+    pairs = [None] * len(wanted)
+    for keys in (("language", "title"), ("language",), ()):
+        for index, stream in enumerate(wanted):
+            if pairs[index] is None:
+                pairs[index] = next((
+                    item for item in rest if item.get("codec_type") == stream.get("codec_type")
+                    and all(_tag(item, key) == _tag(stream, key) for key in keys)
+                ), None)
+                if pairs[index] is not None:
+                    rest.remove(pairs[index])
+    return pairs, rest
+
+
+def aligned_streams(reference, probe):
+    """A/V streams of one item in the first item's track order."""
+    pairs, rest = pair_streams(_av_streams(reference), _av_streams(probe))
+    return [stream for stream in pairs if stream] + rest
+
+
+def comparable_probes(probes):
+    """Pair up tracks and fill missing SDR colour labels before comparing items."""
+    items = [[dict(stream) for stream in aligned_streams(probes[0], probe)] for probe in probes]
+    for streams in zip(*items, strict=False):
+        # An unlabelled video next to an HDR one is a real difference.
+        if {stream.get("color_transfer") for stream in streams} & _HDR_TRANSFERS:
+            continue
+        for field in ("color_space", "color_transfer", "color_primaries"):
+            label = next((stream[field] for stream in streams if stream.get(field) not in {None, "unknown", "unspecified"}), None)
+            for stream in streams:
+                if stream.get(field) in {None, "unknown", "unspecified"}:
+                    stream[field] = label
+    return [{"streams": streams} for streams in items]
+
+
+def _note_languages(listener, tracks):
+    for position, streams in enumerate(tracks, 1):
+        languages = list(dict.fromkeys(filter(None, (_tag(stream, "language") for stream in streams if stream))))
+        if len(languages) > 1:
+            _note(listener, f"Audio track {position} changes language between videos ({', '.join(languages)}).")
 
 
 def _chapter_timestamp(value):
@@ -228,54 +346,87 @@ def _video_origin(probe):
     return _chapter_timestamp(video.get("start_time") or 0)
 
 
-def _check_selected_streams(probes):
-    for item_number, probe in enumerate(probes, 1):
-        for stream in probe.get("streams") or []:
-            if stream.get("codec_type") == "data":
-                raise ValueError(f"Item {item_number} has a data stream this merge cannot preserve safely.")
-
-
 def _chapter_name(path):
     name = Path(path).stem
     return re.sub(r"^\d{1,8}\s+-\s+", "", name).replace("\r", " ").replace("\n", " ")[:200]
 
 
+def _sidecar_video(sidecar, videos):
+    """The one video a subtitle file names, or None when that is not certain."""
+    path = Path(sidecar)
+    stem = path.stem.casefold()
+    exact = [video for video in videos if Path(video).stem.casefold() == stem]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    # Season packs keep subtitles in a folder named after the video.
+    folders = [video for video in videos if Path(video).stem.casefold() == path.parent.name.casefold()]
+    if len(folders) == 1:
+        return folders[0]
+    named = []
+    for video in videos:
+        name = Path(video).stem.casefold()
+        label = stem[len(name):]
+        if stem.startswith(name) and label[0] in "._- [(" and not re.search(
+            r"(?:^|[^a-z])(?:part|pt|cd|disc|ep?)[ ._-]*\d", label
+        ):
+            named.append(video)
+    if named:
+        longest = max(len(Path(video).stem) for video in named)
+        named = [video for video in named if len(Path(video).stem) == longest]
+        return named[0] if len(named) == 1 else None
+    episode = episode_sort_key(path.name)[:3]
+    same = [video for video in videos if episode[0] == 0 and episode_sort_key(Path(video).name)[:3] == episode]
+    return same[0] if len(same) == 1 else None
+
+
 def associate_sidecars(videos, sidecars):
-    """Associate only exact video stems plus recognized language/role suffixes."""
+    """Return ({video: [subtitle files]}, [files that match no single video])."""
     selected = {}
-    sidecar_set = set(sidecars)
+    unmatched = []
+    known = {str(Path(sidecar)).casefold() for sidecar in sidecars}
     for sidecar in sidecars:
-        suffix = Path(sidecar).suffix.casefold()
-        if suffix == ".sub" and str(Path(sidecar).with_suffix(".idx")) in sidecar_set:
+        path = Path(sidecar)
+        suffix = path.suffix.casefold()
+        if suffix == ".sub" and str(path.with_suffix(".idx")).casefold() in known:
             continue
-        if suffix == ".idx" and str(Path(sidecar).with_suffix(".sub")) not in sidecar_set:
-            raise ValueError(f"VobSub index has no matching .sub file: {Path(sidecar).name}")
-        if suffix == ".sub":
-            raise ValueError(f"Standalone .sub subtitle format is ambiguous: {Path(sidecar).name}")
-        same_dir = [video for video in videos if Path(video).parent == Path(sidecar).parent]
-        side_stem = Path(sidecar).stem.casefold()
-        matches = []
-        for video in same_dir:
-            video_stem = Path(video).stem.casefold()
-            if side_stem == video_stem:
-                matches.append(video)
-                continue
-            if side_stem.startswith((video_stem + ".", video_stem + "_", video_stem + "-")):
-                label = side_stem[len(video_stem) + 1:]
-                if re.fullmatch(r"(?:[a-z]{2,3}(?:-[a-z]{2,4})?|forced|signs|sdh|cc|hi)(?:[._-](?:forced|signs|sdh|cc|hi))?", label):
-                    matches.append(video)
-        if len(matches) != 1:
-            raise ValueError(f"Subtitle association is {'ambiguous' if matches else 'missing'}: {Path(sidecar).name}")
-        selected.setdefault(matches[0], []).append(sidecar)
-    return selected
+        video = None
+        if suffix != ".idx" or str(path.with_suffix(".sub")).casefold() in known:
+            # Nearest folder first, so equal names in other sources cannot win.
+            for folder in path.parents:
+                nearby = [item for item in videos if folder in Path(item).parents]
+                if nearby and (video := _sidecar_video(sidecar, nearby)):
+                    break
+        if video:
+            selected.setdefault(video, []).append(sidecar)
+        else:
+            unmatched.append(sidecar)
+    return selected, unmatched
+
+
+def _language_code(word):
+    """IETF code for a subtitle filename word such as en, jpn, pt-BR or English."""
+    if re.fullmatch(r"[a-z]{2,3}(?:-(?:[a-z]{2}|[a-z]{4}|\d{3}))?", word):
+        language = Language.get(word)
+        # Longer codes are mostly rare languages that look like ordinary words.
+        if language.is_valid() and len(language.language or "") == 2:
+            return word
+    elif re.fullmatch(r"[a-z]{4,}", word) and word not in _SUBTITLE_ROLES:
+        with suppress(LookupError):
+            return find_language(word).to_tag()
+    return None
 
 
 def _sidecar_tags(video, sidecar):
-    suffix = Path(sidecar).stem[len(Path(video).stem) + 1:].casefold()
-    language = re.match(r"([a-z]{2,3}(?:-[a-z]{2,4})?)(?:[._-]|$)", suffix)
-    roles = set(re.split(r"[._-]", suffix))
-    return (language.group(1) if language and language.group(1) not in {"sdh", "cc", "hi"}
-            else None), "forced" in roles, bool(roles & {"sdh", "cc", "hi"})
+    stem, name = Path(sidecar).stem.casefold(), Path(video).stem.casefold()
+    label = stem[len(name):] if stem.startswith(name) else stem
+    label = re.sub(r"\b(zh|pt|es|en|fr|sr)_(?=[a-z]{2}\b|[a-z]{4}\b)", r"\1-", label)
+    words = [word for word in re.split(r"[._\s\[\]()]+", label) if word]
+    words = [part for word in words for part in ([word] if _language_code(word) else word.split("-")) if part][-4:]
+    # "hi" means hearing impaired only after another language; alone it is Hindi.
+    languages = [code for word in words if (word == "hi" or word not in _SUBTITLE_ROLES) and (code := _language_code(word))]
+    language = next((code for code in languages if code != "hi"), languages[0] if languages else None)
+    roles = {word for word in words if word in _SUBTITLE_ROLES and not (word == "hi" and language == "hi")}
+    return language, "forced" in roles, bool(roles & {"sdh", "cc", "hi"}), "signs" in roles
 
 
 def validate_merge_encode_profile(profile):
@@ -366,7 +517,9 @@ async def _concat_av(files, probes, target, working, listener):
             return False
         durations.append(duration)
         layouts.append([
-            (tuple(stream.get(field) for field in fields),
+            # A FLAC header holds a checksum of its own file, so it always differs.
+            (tuple(None if field == "extradata_hash" and stream.get("codec_name") == "flac" else stream.get(field)
+                   for field in fields),
              tuple((stream.get("tags") or {}).get(key) for key in ("language", "title")),
              stream.get("disposition"), stream.get("side_data_list"))
             for stream in streams
@@ -429,8 +582,6 @@ async def _concat_av(files, probes, target, working, listener):
 async def _attachment_records(extractor, file_, attachments, working, listener, *, retain=False):
     records = []
     for index, attachment in enumerate(attachments):
-        if int(attachment.get("size") or 0) > 64 * 1024 * 1024:
-            raise ValueError("A source attachment exceeds the 64 MiB inspection limit.")
         target = os.path.join(working, f"attachment-{token_hex(8)}-{index}")
         code, diagnostic = await _run(
             [extractor, file_, "attachments", f"{attachment['id']}:{target}"],
@@ -440,15 +591,18 @@ async def _attachment_records(extractor, file_, attachments, working, listener, 
         if code:
             raise ValueError(f"Could not inspect a source attachment: {diagnostic or code}")
         content = Path(target).read_bytes()
-        if len(content) > 64 * 1024 * 1024:
-            raise ValueError("A source attachment exceeds the inspection limit.")
         name = str(attachment.get("file_name") or "")
         mime = str(attachment.get("content_type") or "")
         digest = hashlib.sha256(content).hexdigest()
         font = name.casefold().endswith((".ttf", ".otf", ".ttc", ".otc")) or mime.casefold().startswith("font/")
+        font_names = set()
+        if font:
+            # An unreadable font is still copied; it just cannot be compared by name.
+            with suppress(ValueError, struct.error):
+                font_names = _font_names(content)
         records.append({
             "id": attachment["id"], "name": name, "mime": mime,
-            "hash": digest, "font_names": _font_names(content) if font else set(), "path": target,
+            "hash": digest, "font_names": font_names, "path": target,
         })
         if not retain:
             os.remove(target)
@@ -461,13 +615,17 @@ async def _select_attachments(executable, files, identities, working, listener):
     kept_attachments = [
         [
             attachment for attachment in info.get("attachments") or []
-            if not str(attachment.get("content_type") or "").casefold().startswith("image/")
+            if int(attachment.get("size") or 0) <= 64 * 1024 * 1024
+            and not str(attachment.get("content_type") or "").casefold().startswith("image/")
             and not str(attachment.get("file_name") or "").casefold().endswith(
                 (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif", ".bmp")
             )
         ]
         for info in identities
     ]
+    if any(int(attachment.get("size") or 0) > 64 * 1024 * 1024
+           for info in identities for attachment in info.get("attachments") or []):
+        _note(listener, "An attachment larger than 64 MB was left out.")
     if not any(kept_attachments):
         return [[] for _ in files], [], [], {}
     extractor = _mkvextract_binary(executable)
@@ -503,7 +661,13 @@ async def _select_attachments(executable, files, identities, working, listener):
         for record in records:
             renamed = conflicts and bool(record["font_names"])
             if renamed:
-                data, aliases = namespace_font(Path(record["path"]).read_bytes(), prefix)
+                try:
+                    data, aliases = namespace_font(Path(record["path"]).read_bytes(), prefix)
+                except ValueError:
+                    renamed = False
+                    _note(listener, f"The font {record['name']} in item {index} could not be renamed, "
+                                    "so some subtitles may use another item's version of it.")
+            if renamed:
                 Path(record["path"]).write_bytes(data)
                 font_maps.setdefault(index, {}).update(aliases)
                 record = dict(record, name=f"{prefix}{record['hash'][:8]}-{record['name']}",
@@ -513,7 +677,9 @@ async def _select_attachments(executable, files, identities, working, listener):
                 continue
             folded_name = record["name"].casefold()
             if folded_name in names and names[folded_name] != record["hash"]:
-                raise ValueError(f"Different attachments share the filename {record['name']!r}.")
+                renamed = True
+                record = dict(record, name=f"{prefix}{record['name']}")
+                folded_name = record["name"].casefold()
             names[folded_name] = record["hash"]
             seen_hashes.add(record["hash"])
             expected.append(record)
@@ -552,16 +718,60 @@ async def _subtitle_evidence(path, listener):
     )
 
 
-async def _prepare_sidecar(sidecar, working, listener):
+def _decode_text(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        from charset_normalizer import from_bytes
+
+        # Timing lines are plain ASCII and only blur the guess.
+        lines = b"\n".join(line for line in data.splitlines() if not line.isascii())
+        # The Latin code pages share most bytes, so tell them apart by the letters they give.
+        for encoding, letters in (
+            ("cp1252", "àáâãäåæçèéêëìíîïñòóôõöøùúûüýÿœß"),
+            ("cp1254", "çğıi̇öşüâîû"),
+            ("cp1250", "ąćęłńóśźżáčďéěíňřšťúůýžäöüőűôĺľŕăâîşţđß"),
+        ):
+            accented = [char for char in lines.decode(encoding, errors="replace").casefold() if not char.isascii()]
+            if set(accented) <= set(letters + "¿¡«»°ªº‘’“”„…–—·\xa0") and len(accented) < sum(map(bytes.isalpha, (lines[i:i + 1] for i in range(len(lines))))):
+                return data.decode(encoding, errors="replace")
+        guess = from_bytes(lines, cp_isolation=[
+            "cp1251", "cp1253", "cp1255", "cp1256", "cp1258", "gb18030", "big5", "cp932", "cp949", "cp874"]).best()
+        guess = guess and data.decode(guess.encoding, errors="replace")
+        return guess or data.decode("cp1252", errors="replace")
+
+
+async def _prepare_sidecar(sidecar, working, listener, frame_rate=None):
     target = os.path.join(working, f"sidecar-{token_hex(8)}.mkv")
+    suffix = Path(sidecar).suffix.casefold()
+    with open(sidecar, "rb") as file_:
+        binary_sub = suffix == ".sub" and b"\0" in file_.read(4096)
+    if suffix in {".srt", ".ass", ".ssa", ".vtt", ".smi"} or suffix == ".sub" and not binary_sub:
+        if os.path.getsize(sidecar) > 64 * 1024 * 1024:
+            raise ValueError("it is too large for a text subtitle")
+        text = _decode_text(Path(sidecar).read_bytes()).replace("\r\n", "\n").replace("\r", "\n")
+        if suffix == ".srt":
+            text = repair_srt(text)
+        sidecar = os.path.join(working, f"text-{token_hex(8)}{suffix}")
+        Path(sidecar).write_text(text, encoding="utf-8", newline="\n")
+    # SAMI and frame-based .sub have no Matroska form, so only those become SRT.
+    convert = suffix == ".smi" or suffix == ".sub"
+    rate = []
+    if convert and not binary_sub and text.lstrip().startswith("{"):
+        rate = ["-f", "microdvd", *(["-subfps", frame_rate] if frame_rate else [])]
     code, diagnostic = await _run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-         "-i", sidecar, "-map", "0:s", "-c:s", "copy", target],
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *rate,
+         "-i", sidecar, "-map", "0:s", "-c:s", "srt" if convert else "copy", target],
         listener,
         timeout=120,
     )
     if code:
-        raise ValueError(f"Could not preserve external subtitle {Path(sidecar).name}: {diagnostic or code}")
+        raise ValueError("FFmpeg could not read it")
+    # Matroska stores a .sup picture as one packet instead of several, so packets cannot be compared.
+    if convert or suffix == ".sup":
+        return target
     before = await _subtitle_evidence(sidecar, listener)
     after = await _subtitle_evidence(target, listener)
     if len(before.get("streams") or []) != len(after.get("streams") or []):
@@ -580,6 +790,33 @@ async def _prepare_sidecar(sidecar, working, listener):
     ]:
         raise ValueError(f"External subtitle events changed: {Path(sidecar).name}")
     return target
+
+
+async def _portable_subtitles(file_, probe, working, listener):
+    """Rewrite embedded subtitles mkvmerge cannot copy with their source timing."""
+    streams = [stream for stream in probe.get("streams") or [] if stream.get("codec_type") == "subtitle"]
+    # mkvmerge restarts MPEG timestamps at zero, unlike FFmpeg.
+    if not streams or ("mpeg" not in str((probe.get("format") or {}).get("format_name") or "")
+                       and all(stream.get("codec_name") in _MATROSKA_SUBTITLES for stream in streams)):
+        return None
+    target = os.path.join(working, f"subtitles-{token_hex(8)}.mkv")
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-copyts", "-i", file_]
+    kept = 0
+    for stream in streams:
+        codec = stream.get("codec_name")
+        if codec in _MATROSKA_SUBTITLES or codec in {"mov_text", "text"}:
+            command += ["-map", f"0:{stream['index']}", f"-c:s:{kept}", "copy" if codec in _MATROSKA_SUBTITLES else "srt"]
+            kept += 1
+        else:
+            _note(listener, f"The {codec or 'unknown'} subtitles in {Path(file_).name} cannot be stored in MKV and were left out.")
+    if kept:
+        code, diagnostic = await _run([*command, "-map_chapters", "-1", "-avoid_negative_ts", "disabled", target], listener)
+        if not code:
+            return target
+        if listener.is_cancelled:
+            raise ValueError(diagnostic)
+        _note(listener, f"The subtitles in {Path(file_).name} could not be read and were left out.")
+    return ""
 
 
 def _packets_by_stream(evidence):
@@ -670,7 +907,8 @@ async def _validate_playback(candidate, probe, listener):
         points = {start, (start + end) / 2, max(start, end - Decimal("0.6"))}
         for point in sorted(points):
             command = [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin",
+                # A damaged spot in a source must not reject the merge; no frames at all does.
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-seek_timestamp", "1", "-ss", format(point, "f"), "-i", candidate,
                 "-map", f"0:{stream['index']}",
                 "-vf" if kind == "video" else "-af", "setpts=PTS-STARTPTS" if kind == "video" else "asetpts=PTS-STARTPTS",
@@ -688,11 +926,11 @@ async def _validate_playback(candidate, probe, listener):
 
 
 async def _video_frames(path, indexes, listener):
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-i", path]
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path]
     for index in indexes:
         command += ["-map", f"0:{index}"]
     command += ["-an", "-c:v", "rawvideo", "-fps_mode", "passthrough", "-f", "framemd5", "pipe:1"]
-    code, diagnostic = await _run(command, listener)
+    code, diagnostic = await _run(command, listener, timeout=float("inf"))
     if code:
         raise ValueError(f"Video header compatibility verification failed: {diagnostic or code}")
     frames = {}
@@ -705,8 +943,8 @@ async def _video_frames(path, indexes, listener):
     return frames
 
 
-async def _join_subtitle_tracks(executable, candidate, working, listener, font_maps=None):
-    """Combine text lanes; reject incompatible text and preserve bitmap tracks."""
+async def _join_subtitle_tracks(executable, candidate, working, listener, font_maps=None, ends=()):
+    """Combine text lanes; tracks that would look different when joined stay separate."""
     identity = await _json_command([executable, "-J", candidate], listener)
     evidence = await _subtitle_evidence(candidate, listener)
     tracks = _tracks(identity, "subtitles")
@@ -718,9 +956,9 @@ async def _join_subtitle_tracks(executable, candidate, working, listener, font_m
     text_paths = {}
     for index, stream in enumerate(evidence.get("streams") or []):
         codec = stream.get("codec_name")
-        if codec in {"ass", "subrip"}:
+        if codec in {"ass", "subrip", "webvtt"}:
             text_paths[index] = os.path.join(working, f"text-{index}.{'ass' if codec == 'ass' else 'srt'}")
-            extraction += ["-map", f"0:{stream['index']}", "-c:s", "copy", text_paths[index]]
+            extraction += ["-map", f"0:{stream['index']}", "-c:s", "srt" if codec == "webvtt" else "copy", text_paths[index]]
     if text_paths:
         code, diagnostic = await _run(extraction, listener)
         if code:
@@ -734,8 +972,10 @@ async def _join_subtitle_tracks(executable, candidate, working, listener, font_m
         item_number = re.match(r"Episode (\d+)", properties.get("track_name") or "")
         item_number = int(item_number[1]) if item_number else index
         codec = stream.get("codec_name")
+        # WebVTT cannot be joined as it is, so a track spanning several videos becomes SRT.
+        codec = "subrip" if codec == "webvtt" else codec
         document = None
-        fonts_changed = False
+        changed = False
         if index in text_paths:
             try:
                 document = read_document(Path(text_paths[index]).read_text(encoding="utf-8-sig"), codec)
@@ -745,45 +985,44 @@ async def _join_subtitle_tracks(executable, candidate, working, listener, font_m
                 # Preserve unusual ASS sections/layouts as their original track.
                 document = None
             if document is not None and len(document["events"]) != len(packets.get(stream["index"], [])):
-                raise ValueError("Subtitle extraction changed the number of events.")
-            if codec == "ass" and font_maps.get(item_number):
-                if document is None:
-                    raise ValueError("Cannot update font references in an unreadable ASS subtitle.")
-                fonts_changed = rename_fonts(document, font_maps[item_number])
+                document = None
+            if document is None and font_maps.get(item_number) and codec == "ass":
+                _note(listener, f"Subtitles in item {item_number} could not be updated to their own fonts and may look different.")
+            if document is not None:
+                changed = codec == "ass" and bool(font_maps.get(item_number)) and rename_fonts(document, font_maps[item_number])
+                if 0 < item_number <= len(ends):
+                    clipped = clip_document(document, ends[item_number - 1])
+                    changed |= clipped and stream.get("codec_name") != "webvtt"
         role = (properties.get("language") or "und",) + tuple(bool(properties.get(key)) for key in (
             "forced_track", "hearing_impaired", "visual_impaired", "text_descriptions", "commentary",
         ))
         position_key = (item_number, codec, role)
         lane = (codec, role, lane_positions[position_key])
         lane_positions[position_key] += 1
-        key = (*lane, document["key"] if document else index)
-        matches = [group for group in groups if group["key"] == key
-                   and item_number not in group["items"]] if document else []
-        group = next((group for group in matches if group["title"] == title), None)
-        group = group or next(iter(matches), None)
-        if group is None:
-            group = {"key": key, "tracks": [], "documents": [], "items": set(),
-                     "properties": properties, "title": title, "codec": codec, "fonts_changed": False}
+        matches = []
+        for group in groups:
+            if document and group["documents"] and group["lane"] == lane and item_number not in group["items"]:
+                conformed = conform_document(document, group["documents"][0])
+                if conformed:
+                    matches.append((group, conformed))
+        match = next((item for item in matches if item[0]["title"] == title), None) or next(iter(matches), None)
+        if match:
+            group, document = match
+        else:
+            group = {"lane": lane, "tracks": [], "documents": [], "items": set(),
+                     "properties": properties, "title": title, "codec": codec, "changed": False}
             groups.append(group)
         group["tracks"].append((track, stream))
         group["items"].add(item_number)
-        group["fonts_changed"] |= fonts_changed
+        group["changed"] |= changed
         if document:
             group["documents"].append(document)
-    lanes = Counter(group["key"][:3] for group in groups if group["codec"] in {"ass", "subrip"})
+    lanes = Counter(group["lane"] for group in groups if group["codec"] in {"ass", "subrip"})
     for lane, count in lanes.items():
-        if count <= 1:
-            continue
-        related = [group for group in groups if group["key"][:3] == lane]
-        settings = [dict(group["documents"][0]["key"][0]) for group in related if group["documents"] and group["codec"] == "ass"]
-        differences = sorted(key for key in set().union(*(set(item) for item in settings))
-                             if len({item.get(key) for item in settings}) > 1) if settings else []
-        reason = ", ".join(differences) or "unsupported subtitle header, styles, or event format"
-        raise ValueError(
-            f"Cannot create one continuous {lane[1][0]} dialogue subtitle track: {reason}. "
-            "The merge stopped instead of publishing separate episode subtitle tracks."
-        )
-    if not any(len(group["tracks"]) > 1 or group["fonts_changed"] for group in groups):
+        if count > 1:
+            _note(listener, f"The {lane[1][0]} subtitles use different styling rules between videos, "
+                            f"so they are {count} separate tracks instead of one.")
+    if not any(len(group["tracks"]) > 1 or group["changed"] for group in groups):
         return candidate, len(tracks), len(tracks)
 
     if shutil.disk_usage(working).free < os.path.getsize(candidate) + 64 * 1024**2:
@@ -799,7 +1038,7 @@ async def _join_subtitle_tracks(executable, candidate, working, listener, font_m
                          next((i for i, group in enumerate(groups) if not group["properties"].get("forced_track")), 0))
     for index, group in enumerate(groups):
         target = os.path.join(working, f"lane-{index}.mkv")
-        if len(group["tracks"]) > 1 or group["fonts_changed"]:
+        if len(group["tracks"]) > 1 or group["changed"]:
             text = join_documents(group["documents"])
             text_path = os.path.join(working, f"lane-{index}.{'ass' if group['codec'] == 'ass' else 'srt'}")
             Path(text_path).write_text(text, encoding="utf-8")
@@ -872,7 +1111,9 @@ async def merge_copy(
         return False, "Merge requires at least two inputs with one probe per input."
     sidecars = sidecars or {}
     try:
-        _check_selected_streams(probes)
+        if any(stream.get("codec_type") == "data" and stream.get("codec_tag_string") not in {"tmcd", "text"}
+               for probe in probes for stream in probe.get("streams") or []):
+            _note(listener, "Data streams such as camera or GPS data were left out.")
         identities = [
             await _json_command([executable, "-J", file_], listener)
             for file_ in files
@@ -884,13 +1125,26 @@ async def merge_copy(
         ]
         if not av_layout or not av_layout[0]:
             raise ValueError("The selected inputs have no playable A/V tracks.")
+        av_streams = [aligned_streams(probes[0], probe) for probe in probes]
+        if not av_override:
+            for index, (layout, streams, probe) in enumerate(zip(av_layout, av_streams, probes, strict=True)):
+                if len(layout) != len(streams):
+                    raise ValueError(f"Item {index + 1} has a video or audio format that cannot be stored in MKV without encoding.")
+                order = [stream["index"] for stream in _av_streams(probe)]
+                av_layout[index] = [layout[order.index(stream["index"])] for stream in streams]
+            _note_languages(listener, [tracks for tracks in zip(*av_streams, strict=False)
+                                       if tracks[0]["codec_type"] == "audio"])
+        source_size = sum(os.path.getsize(file_) for file_ in files)
+        first = 90 if av_override else 0
+        step = (100 - first) / 100
         kinds = [track["type"] for track in av_layout[0]]
         if not av_override and ("video" not in kinds or any(
             [track["type"] for track in layout] != kinds
-            or _av_identity(layout, allow_video_headers=True) != _av_identity(av_layout[0], allow_video_headers=True)
+            or not _same_format(av_layout[0], layout)
             for layout in av_layout[1:]
         )):
-            raise ValueError("The selected A/V track layouts cannot be appended without loss.")
+            raise ValueError("The selected A/V track layouts cannot be appended without loss. "
+                             "Use --merge -en to convert the videos to one format.")
         with tempfile.TemporaryDirectory(prefix="merge-", dir=os.path.dirname(output_file)) as working:
             av_file = av_override or os.path.join(working, "timeline.mkv")
             chapters_file = os.path.join(working, "chapters.txt")
@@ -901,20 +1155,16 @@ async def merge_copy(
             if not av_override:
                 append_files = files
                 append_layouts = av_layout
-                probe_headers = [tuple(stream.get("extradata_hash") for stream in probe.get("streams") or []
-                                       if stream.get("codec_type") == "video" and not (stream.get("disposition") or {}).get("attached_pic"))
-                                 for probe in probes]
+                probe_headers = [tuple(stream.get("extradata_hash") for stream in streams if stream["codec_type"] == "video")
+                                 for streams in av_streams]
                 changed_headers = (any(_av_identity(layout) != _av_identity(av_layout[0]) for layout in av_layout[1:])
                                    or any(headers != probe_headers[0] for headers in probe_headers[1:]))
                 if changed_headers:
                     append_files = []
                     append_layouts = []
-                    for index, (file_, probe) in enumerate(zip(files, probes, strict=True)):
+                    for index, (file_, streams) in enumerate(zip(files, av_streams, strict=True)):
                         prepared = os.path.join(working, f"headers-{index}.mkv")
                         command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-copyts", "-i", file_]
-                        streams = [stream for stream in probe.get("streams") or []
-                                   if stream.get("codec_type") in {"video", "audio"}
-                                   and not (stream.get("disposition") or {}).get("attached_pic")]
                         for stream in streams:
                             command += ["-map", f"0:{stream['index']}"]
                         command += ["-c", "copy", "-map_chapters", "-1", "-avoid_negative_ts", "disabled"]
@@ -945,16 +1195,17 @@ async def merge_copy(
                     if index:
                         command.append("+")
                     command += ["--no-subtitles", "--no-attachments", "--no-chapters", "--no-global-tags"]
-                    streams = [stream for stream in probes[index].get("streams") or []
-                               if stream.get("codec_type") in {"video", "audio"}
-                               and not (stream.get("disposition") or {}).get("attached_pic")]
-                    for track, stream in zip(append_layouts[index], streams, strict=True):
+                    for track, stream in zip(append_layouts[index], av_streams[index], strict=True):
                         if "default" in (stream.get("disposition") or {}):
                             command += ["--default-track-flag", f"{track['id']}:{'yes' if stream['disposition']['default'] else 'no'}"]
                     command.append(file_)
                 concatenated = not changed_headers and await _concat_av(files, probes, av_file, working, listener)
                 if not concatenated:
-                    code, diagnostic = await _run(command, listener)
+                    code, diagnostic = await _run(
+                        command, listener, progress=_progress(listener, 0, 45, path=av_file, total=source_size))
+                    if "Appending tracks of this type" in diagnostic:
+                        raise ValueError("These videos have an audio or video format, such as FLAC, that can only be joined "
+                                         "when the files match exactly. Use --merge -en to convert the videos to one format.")
                     if code:
                         raise ValueError(f"A/V append failed: {diagnostic or f'exit {code}'}")
                 if changed_headers:
@@ -999,6 +1250,15 @@ async def merge_copy(
             subtitle_inputs = []
             for index, (file_, info, probe) in enumerate(zip(files, identities, probes, strict=True)):
                 subtitles = _tracks(info, "subtitles")
+                subtitle_file = file_
+                portable = await _portable_subtitles(file_, probe, working, listener)
+                if portable is not None:
+                    if attachment_ids[index]:
+                        command += ["--no-video", "--no-audio", "--no-subtitles", "--no-chapters", "--no-global-tags",
+                                    "--attachments", ",".join(map(str, attachment_ids[index])), file_]
+                        attachment_ids[index] = []
+                    subtitle_file = portable
+                    subtitles = _tracks(await _json_command([executable, "-J", portable], listener), "subtitles") if portable else []
                 if subtitles or attachment_ids[index]:
                     command += ["--no-video", "--no-audio", "--no-chapters", "--no-global-tags"]
                     if attachment_ids[index]:
@@ -1008,7 +1268,7 @@ async def merge_copy(
                     if subtitles:
                         command += ["--subtitle-tracks", ",".join(str(track["id"]) for track in subtitles)]
                         origin = _video_origin(probe) if av_override else _origin(probe)
-                        subtitle_inputs.append((file_, starts[index] - origin, index + 1))
+                        subtitle_inputs.append((subtitle_file, starts[index] - origin, index + 1))
                     else:
                         command.append("--no-subtitles")
                     for track in subtitles:
@@ -1022,14 +1282,22 @@ async def merge_copy(
                         source_default = (track.get("properties") or {}).get("default_track") or (not has_default and subtitle_count == 0)
                         command += ["--default-track-flag", f"{track_id}:{'yes' if source_default else 'no'}"]
                         subtitle_count += 1
-                    command.append(file_)
+                    command.append(subtitle_file)
                 for sidecar in sidecars.get(file_, []):
-                    prepared = await _prepare_sidecar(sidecar, working, listener)
-                    side_info = await _json_command([executable, "-J", prepared], listener)
-                    side_tracks = _tracks(side_info, "subtitles")
-                    if not side_tracks:
-                        raise ValueError(f"External file contains no subtitle track: {Path(sidecar).name}")
-                    language, forced, hearing_impaired = _sidecar_tags(file_, sidecar)
+                    rate = next((stream.get("avg_frame_rate") for stream in av_streams[index]
+                                 if stream["codec_type"] == "video"), None)
+                    try:
+                        prepared = await _prepare_sidecar(sidecar, working, listener, rate)
+                        side_info = await _json_command([executable, "-J", prepared], listener)
+                        side_tracks = _tracks(side_info, "subtitles")
+                        if not side_tracks:
+                            raise ValueError("it contains no subtitles")
+                    except (OSError, ValueError) as error:
+                        if listener.is_cancelled:
+                            raise
+                        _note(listener, f"Subtitle file {Path(sidecar).name} was left out: {error}.")
+                        continue
+                    language, forced, hearing_impaired, signs = _sidecar_tags(file_, sidecar)
                     command += ["--no-video", "--no-audio", "--no-attachments", "--no-chapters", "--no-global-tags",
                                  "--subtitle-tracks", ",".join(str(track["id"]) for track in side_tracks)]
                     for track in side_tracks:
@@ -1042,7 +1310,6 @@ async def merge_copy(
                             command += ["--forced-display-flag", f"{track_id}:yes"]
                         if hearing_impaired:
                             command += ["--hearing-impaired-flag", f"{track_id}:yes"]
-                        signs = 'signs' in re.split(r"[._-]", Path(sidecar).stem[len(Path(file_).stem):].casefold())
                         label = f"{track.get('codec', 'subtitles')}{' signs' if signs else ''}"
                         command += ["--track-name", f"{track_id}:Episode {index + 1:02d} - {label}"]
                         command += ["--default-track-flag", f"{track_id}:{'yes' if subtitle_count == 0 else 'no'}"]
@@ -1052,14 +1319,15 @@ async def merge_copy(
             for attachment in extra_attachments:
                 command += ["--attachment-name", attachment["name"],
                             "--attachment-mime-type", attachment["mime"], "--attach-file", attachment["path"]]
-            code, diagnostic = await _run(command, listener)
+            code, diagnostic = await _run(command, listener, progress=_progress(
+                listener, first + 45 * step, first + 85 * step, path=candidate, total=os.path.getsize(av_file)))
             if code:
                 raise ValueError(f"Final Matroska assembly failed: {diagnostic or f'exit {code}'}")
             await _validate_subtitles(subtitle_inputs, candidate, listener)
             if not av_override:
                 os.remove(av_file)
             candidate, subtitle_count, independent_count = await _join_subtitle_tracks(
-                executable, candidate, working, listener, font_maps
+                executable, candidate, working, listener, font_maps, [*starts[1:], timeline_end]
             )
             final_probe = await _json_command(
                 ["ffprobe", "-v", "error", "-show_streams", "-show_chapters", "-show_format", "-show_data_hash", "sha256", "-of", "json", candidate],
@@ -1070,7 +1338,9 @@ async def merge_copy(
             if [stream.get("codec_type") for stream in final_probe.get("streams") or [] if stream.get("codec_type") in {"video", "audio"}] != kinds:
                 raise ValueError("The merged output changed the selected A/V track layout.")
             actual_duration = _chapter_timestamp((final_probe.get("format") or {}).get("duration"))
-            if abs(actual_duration - expected_duration) > Decimal("0.05"):
+            # Image subtitles may stay on screen past the last frame.
+            longer = actual_duration - expected_duration
+            if longer < Decimal("-0.05") or (longer > Decimal("0.05") and not subtitle_count):
                 raise ValueError("Final mux duration differs from the validated A/V timeline.")
             actual_av = [
                 stream for stream in final_probe.get("streams") or []
@@ -1080,22 +1350,28 @@ async def merge_copy(
                 stream for stream in av_probe.get("streams") or []
                 if stream.get("codec_type") in {"video", "audio"}
             ]
+            rewritten_header = False
             for original, merged in zip(original_av, actual_av, strict=True):
-                for field in ("codec_name", "width", "height", "sample_rate", "channels", "extradata_hash", "disposition"):
+                if original["codec_type"] == "video":
+                    rewritten_header |= original.get("extradata_hash") != merged.get("extradata_hash")
+                for field in ("codec_name", "width", "height", "sample_rate", "channels", "disposition"):
                     if original.get(field) is not None and original.get(field) != merged.get(field):
                         raise ValueError(f"The merged A/V track changed {field}.")
             await _validate_attachments(
                 executable, candidate, expected_attachments, working, listener
             )
             await _validate_playback(candidate, final_probe, listener)
-            if not av_override and changed_headers:
+            if rewritten_header or (not av_override and changed_headers):
                 # Differing codec headers are accepted only with identical decoded pictures.
                 expected_frames = {}
-                for file_, probe in zip(files, probes, strict=True):
-                    indexes = [stream["index"] for stream in probe["streams"] if stream["codec_type"] == "video"
-                               and not (stream.get("disposition") or {}).get("attached_pic")]
+                sources = [(av_file, original_av)] if av_override else list(zip(files, av_streams, strict=True))
+                for number, (file_, streams) in enumerate(sources, 1):
+                    indexes = [stream["index"] for stream in streams if stream["codec_type"] == "video"]
                     for position, frames in (await _video_frames(file_, indexes, listener)).items():
                         expected_frames.setdefault(position, []).extend(frames)
+                    if report := _progress(listener, first + 85 * step, first + 92 * step, path=candidate,
+                                           total=os.path.getsize(candidate) * len(sources) / number):
+                        report()
                 indexes = [stream["index"] for stream in actual_av if stream["codec_type"] == "video"]
                 if await _video_frames(candidate, indexes, listener) != expected_frames:
                     raise ValueError("The appended video did not preserve every source frame across codec-header changes. Use an explicit merge encode profile.")
@@ -1103,11 +1379,20 @@ async def merge_copy(
                 raise ValueError("Merge was cancelled before publication.")
             # The candidate and published artifact are on one filesystem. A
             # hard link atomically refuses to replace an unrelated output.
-            os.link(candidate, output_file)
+            try:
+                os.link(candidate, output_file)
+            except FileExistsError:
+                raise
+            except OSError:
+                # Some mounted volumes have no hard links.
+                if os.path.exists(output_file):
+                    raise
+                os.rename(candidate, output_file)
             listener.merge_subtitle_count = subtitle_count
             listener.merge_subtitle_summary = (
                 f"{subtitle_count} selectable subtitle tracks. Compatible tracks continue across episodes. "
-                f"{independent_count} tracks cover individual parts or use separate formats/settings."
+                + (f"{independent_count} tracks cover individual parts or use separate formats/settings."
+                   if independent_count else "")
                 if subtitle_count else "No subtitle tracks found."
             )
             return output_file, ""
@@ -1116,6 +1401,53 @@ async def merge_copy(
         return False, "Merge was cancelled."
     except (OSError, ValueError, InvalidOperation) as error:
         return False, str(error)
+
+
+def _display_size(stream):
+    """Picture size as shown, after pixel shape and phone rotation."""
+    width, height = int(stream.get("width") or 0), int(stream.get("height") or 0)
+    with suppress(ValueError, ZeroDivisionError):
+        across, down = map(int, str(stream.get("sample_aspect_ratio") or "1:1").split(":"))
+        width = round(width * across / down) or width
+    rotation = next((item["rotation"] for item in stream.get("side_data_list") or []
+                     if item.get("rotation") is not None), 0)
+    return (height, width) if round(float(rotation)) % 180 else (width, height)
+
+
+def _color_filters(tracks):
+    """Per-item (before, after) filters that bring SDR sources to one colour description."""
+    def explicit(track, field):
+        value = track.get(field)
+        return None if value in {None, "unknown", "unspecified", "reserved", "gbr"} else value
+
+    transfers = {explicit(track, "color_transfer") for track in tracks}
+    if transfers & _HDR_TRANSFERS and len(transfers) > 1:
+        raise ValueError("Some videos are HDR and others are not, or they use different HDR types. Merge them separately.")
+    names = {"bt709": "bt709", "smpte170m": "smpte170m", "bt470bg": "bt470", "smpte240m": "smpte240m",
+             "fcc": "fcc", "bt2020nc": "bt2020", "bt2020c": "bt2020"}
+    # FFmpeg defaults YUV to limited range; JPEG YUV and RGB are full.
+    ranges = [explicit(track, "color_range") or (
+        "pc" if str(track.get("pix_fmt") or "").startswith(("yuvj", "rgb", "bgr", "gbr")) else "tv") for track in tracks]
+    spaces = [explicit(track, "color_space") for track in tracks]
+    found = list(dict.fromkeys(filter(None, spaces)))
+    if any(space not in names for space in found) and len(set(spaces)) > 1:
+        raise ValueError("The videos use colour formats that cannot be converted to each other.")
+    if len(set(spaces)) == 1 and len(set(ranges)) == 1 and len({explicit(track, "color_primaries") for track in tracks} | {None}) <= 2 \
+            and len(transfers) == 1:
+        return [("", "")] * len(tracks)
+    target = found[0] if found else None
+    primaries = next(filter(None, (explicit(track, "color_primaries") for track in tracks)), None)
+    transfer = next(filter(None, (explicit(track, "color_transfer") for track in tracks)), None)
+    after = "".join(f":{key}={value}" for key, value in (
+        ("colorspace", target), ("color_primaries", primaries), ("color_trc", transfer)) if value)
+    result = []
+    for space, range_ in zip(spaces, ranges, strict=True):
+        convert = f":in_range={range_}:out_range=tv"
+        if target:
+            # An unlabelled video is taken to match the others.
+            convert += f":in_color_matrix={names[space or target]}:out_color_matrix={names[target]}"
+        result.append((convert, f",setparams=range=tv{after}"))
+    return result
 
 
 async def merge_encode(listener, files, output_file, probes, profile, *, sidecars=None):
@@ -1129,124 +1461,168 @@ async def merge_encode(listener, files, output_file, probes, profile, *, sidecar
     audio_codec = profile.get("audio_codec", "aac")
     video_params = profile.get("video_params") or {}
     audio_params = profile.get("audio_params") or {}
-    video_tracks = []
-    audio_tracks = []
     try:
-        _check_selected_streams(probes)
-        for probe in probes:
-            videos = [stream for stream in probe.get("streams") or []
-                      if stream.get("codec_type") == "video" and not (stream.get("disposition") or {}).get("attached_pic")]
-            audios = [stream for stream in probe.get("streams") or [] if stream.get("codec_type") == "audio"]
-            if len(videos) != 1:
-                raise ValueError("Continuous merge encoding requires one video stream per item.")
+        video_tracks = []
+        for number, probe in enumerate(probes, 1):
+            videos = [stream for stream in _av_streams(probe) if stream["codec_type"] == "video"]
+            if not videos:
+                raise ValueError(f"Item {number} has no playable video stream.")
+            if len(videos) > 1:
+                _note(listener, f"Item {number} has more than one video track; only the first was encoded.")
             video_tracks.append(videos[0])
-            audio_tracks.append(audios)
-        audio_count = len(audio_tracks[0])
-        if any(len(tracks) != audio_count for tracks in audio_tracks):
-            raise ValueError("The source audio track counts differ; no track will be silently dropped or synthesized.")
-        for position in range(audio_count):
-            identity = [
-                ((tracks[position].get("tags") or {}).get("language"),
-                 tuple((tracks[position].get("disposition") or {}).get(key) for key in ("forced", "hearing_impaired")))
-                for tracks in audio_tracks
-            ]
-            if any(item != identity[0] for item in identity[1:]):
-                raise ValueError(f"Audio track {position + 1} changes language or role between items.")
-        color_fields = ("color_range", "color_space", "color_transfer", "color_primaries")
-        color_values = []
-        for track in video_tracks:
-            values = [track.get(field) for field in color_fields]
-            if values[0] in {None, "unknown", "unspecified"}:
-                # FFmpeg defaults YUV to limited range; JPEG YUV and RGB are full.
-                values[0] = "pc" if str(track.get("pix_fmt") or "").startswith(("yuvj", "rgb", "bgr", "gbr")) else "tv"
-            color_values.append(values)
-        if any(values != color_values[0] for values in color_values[1:]):
-            raise ValueError("Input color or HDR properties differ; this profile does not define a safe conversion.")
+        item_audio = [[stream for stream in _av_streams(probe) if stream["codec_type"] == "audio"] for probe in probes]
+        output_audio = max(item_audio, key=len)
+        audio_count = len(output_audio)
+        audio_tracks = []
+        for number, tracks in enumerate(item_audio, 1):
+            pairs, _ = pair_streams(output_audio, tracks)
+            missing = [position for position, stream in enumerate(pairs, 1) if stream is None]
+            if missing and tracks:
+                # Repeating what the video has beats sudden silence in the selected track.
+                pairs = [stream or tracks[0] for stream in pairs]
+                _note(listener, f"Item {number} has no audio track {', '.join(map(str, missing))}; its first audio track is used there.")
+            elif missing:
+                _note(listener, f"Item {number} has no audio, so that part is silent.")
+            audio_tracks.append(pairs)
+        _note_languages(listener, zip(*audio_tracks, strict=True))
+        color = _color_filters(video_tracks)
         pixel_format = str(video_params.get("pix_fmt") or "yuv420p")
-        if video_tracks[0].get("color_transfer") in {"smpte2084", "arib-std-b67"} and "10" not in pixel_format:
-            raise ValueError("HDR input cannot be flattened into this profile's pixel format.")
-        width = int(video_params.get("width") or video_tracks[0].get("width") or 0)
-        height = int(video_params.get("height") or video_tracks[0].get("height") or 0)
-        if not (16 <= width <= 7680 and 16 <= height <= 4320 and width % 2 == height % 2 == 0):
+        if video_tracks[0].get("color_transfer") in _HDR_TRANSFERS and "10" not in pixel_format:
+            if video_codec not in {"libx264", "libx265", "libsvtav1"} or video_params.get("profile") not in (None, ""):
+                raise ValueError("These videos are HDR, which needs an encode preset with a 10-bit pixel format.")
+            pixel_format = "yuv420p10le"
+        sizes = [_display_size(track) for track in video_tracks]
+        # The largest source sets the frame, so no video loses detail.
+        largest = max(sizes, key=lambda size: size[0] * size[1])
+        width, height = int(video_params.get("width") or 0), int(video_params.get("height") or 0)
+        if not width and not height:
+            width, height = largest
+        width = width or round(height * largest[0] / largest[1])
+        height = height or round(width * largest[1] / largest[0])
+        width, height = width - width % 2, height - height % 2
+        if not (16 <= width <= 7680 and 16 <= height <= 4320):
             raise ValueError("The merge encode profile has invalid output dimensions.")
-        channels = audio_params.get("channels")
-        if channels is None and audio_count:
-            channel_counts = {int(track.get("channels") or 0) for tracks in audio_tracks for track in tracks}
-            if len(channel_counts) != 1:
-                raise ValueError("Audio channel layouts differ; select an explicit encoded channel count.")
-            channels = channel_counts.pop()
-        channels = int(channels or 2)
-        layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(channels)
-        if layout is None:
-            raise ValueError("The selected encoded channel layout is unsupported for a continuous merge.")
-        sample_rate = int(audio_params.get("sample_rate") or (audio_tracks[0][0].get("sample_rate") if audio_count else 48000) or 0)
+        # Channel counts FFmpeg's encoders accept, per output track.
+        supported = [count for count in (1, 2, 6, 8)
+                     if count <= {"ac3": 6, "eac3": 6, "libmp3lame": 2}.get(audio_codec, 8)]
+        layouts = []
+        for position in range(audio_count):
+            wanted = int(audio_params.get("channels") or 0) or max(
+                int((tracks[position] or {}).get("channels") or 0) for tracks in audio_tracks) or 2
+            channels = next((count for count in supported if count >= wanted), supported[-1])
+            layouts.append((channels, {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}[channels]))
+        sample_rate = int(audio_params.get("sample_rate") or (output_audio[0].get("sample_rate") if audio_count else 48000) or 0)
         if not 8000 <= sample_rate <= 192000:
             raise ValueError("The selected encoded audio sample rate is invalid.")
+        if audio_codec == "libopus" or (sample_rate > 48000 and audio_codec != "flac"):
+            sample_rate = 48000
         spans = [_video_span(probe) for probe in probes]
         starts = [Decimal(0)]
         for span in spans[:-1]:
             starts.append(starts[-1] + span)
         with tempfile.TemporaryDirectory(prefix="merge-encode-", dir=os.path.dirname(output_file)) as working:
             av_file = os.path.join(working, "encoded-timeline.mkv")
-            filters = []
-            joined = []
-            for index, (span, tracks) in enumerate(zip(spans, audio_tracks, strict=True)):
-                duration = format(span, "f")
-                origin = format(_video_origin(probes[index]), "f")
-                video_chain = (
-                    f"[{index}:{video_tracks[index]['index']}]trim=duration={duration},setpts=PTS-STARTPTS,"
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pixel_format}[v{index}]"
-                )
-                filters.append(video_chain)
-                joined.append(f"[v{index}]")
-                for audio_index, _ in enumerate(tracks):
-                    filters.append(
-                        f"[{index}:a:{audio_index}]asetpts=PTS-({origin})/TB,"
-                        f"aresample={sample_rate}:async=1:first_pts=0,"
-                        f"aformat=channel_layouts={layout},apad=pad_dur={duration},"
-                        f"atrim=duration={duration}[a{index}_{audio_index}]"
+            progress_file = os.path.join(working, "progress.txt")
+            # Every input of one command stays open, at about 65 MB each for 1080p,
+            # so a long list is encoded in groups and joined without re-encoding.
+            count = -(-len(files) // 6)
+            groups = [range(len(files) * n // count, len(files) * (n + 1) // count) for n in range(count)]
+            parts = [av_file] if count == 1 else [os.path.join(working, f"part-{n}.mkv") for n in range(count)]
+            total = sum(spans)
+            done = Decimal(0)
+            for group, part in zip(groups, parts, strict=True):
+                seconds = sum(spans[index] for index in group)
+                filters = []
+                joined = []
+                for slot, index in enumerate(group):
+                    span, tracks = spans[index], audio_tracks[index]
+                    duration = format(span, "f")
+                    origin = format(_video_origin(probes[index]), "f")
+                    shown_width, shown_height = sizes[index]
+                    fit = min(width / shown_width, height / shown_height)
+                    fitted = [min(limit, max(2, round(size * fit / 2) * 2))
+                              for size, limit in ((shown_width, width), (shown_height, height))]
+                    convert, tagged = color[index]
+                    video_chain = (
+                        f"[{slot}:{video_tracks[index]['index']}]trim=duration={duration},setpts=PTS-STARTPTS,"
+                        f"scale={fitted[0]}:{fitted[1]}{convert},"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format={pixel_format}{tagged}[v{index}]"
                     )
-                    joined.append(f"[a{index}_{audio_index}]")
-            outputs = "[v]" + "".join(f"[a{index}]" for index in range(audio_count))
-            filters.append("".join(joined) + f"concat=n={len(files)}:v=1:a={audio_count}{outputs}")
-            command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-copyts"]
-            for file_ in files:
-                command += ["-i", file_]
-            command += ["-filter_complex", ";".join(filters), "-map", "[v]"]
-            for index in range(audio_count):
-                command += ["-map", f"[a{index}]"]
-            command += ["-map_metadata", "-1", "-map_chapters", "-1",
-                        "-c:v", video_codec, "-pix_fmt", pixel_format,
-                        "-c:a", audio_codec]
-            for index, stream in enumerate(audio_tracks[0]):
-                for key in ("language", "title"):
-                    value = (stream.get("tags") or {}).get(key)
-                    if value:
-                        command += [f"-metadata:s:a:{index}", f"{key}={value}"]
-                flags = "+".join(key for key, value in (stream.get("disposition") or {}).items() if value)
-                command += [f"-disposition:a:{index}", flags or "0"]
-            if video_codec == "mpeg4":
-                command += ["-q:v", str(max(1, min(31, round(float(video_params.get("crf", 24)) / 6))))]
-            else:
-                command += ["-crf", str(video_params.get("crf", 23))]
-            if video_codec in {"libx264", "libx265", "libsvtav1"}:
-                command += ["-preset", str(video_params.get("preset", "medium"))]
-            if video_codec in {"libx264", "libx265"}:
-                if video_params.get("profile"):
-                    command += ["-profile:v", str(video_params["profile"])]
-                if video_params.get("level"):
-                    command += ["-level:v", str(video_params["level"])]
-            if video_codec == "libvpx-vp9":
-                command += ["-b:v", "0"]
-            if audio_params.get("bitrate"):
-                command += ["-b:a", str(audio_params["bitrate"])]
-            if audio_codec == "libopus" and audio_params.get("vbr") is False:
-                command += ["-vbr", "off"]
-            command += ["-ar", str(sample_rate), "-ac", str(channels), av_file]
-            code, diagnostic = await _run(command, listener)
-            if code:
-                raise ValueError(f"Continuous merge encoding failed: {diagnostic or code}")
+                    filters.append(video_chain)
+                    joined.append(f"[v{index}]")
+                    for audio_index, stream in enumerate(tracks):
+                        layout = layouts[audio_index][1]
+                        if stream is None:
+                            filters.append(f"anullsrc=r={sample_rate}:cl={layout},atrim=duration={duration}[a{index}_{audio_index}]")
+                        else:
+                            filters.append(
+                                f"[{slot}:{stream['index']}]asetpts=PTS-({origin})/TB,"
+                                f"aresample={sample_rate}:async=1:first_pts=0,"
+                                f"aformat=channel_layouts={layout},apad=pad_dur={duration},"
+                                f"atrim=duration={duration}[a{index}_{audio_index}]"
+                            )
+                        joined.append(f"[a{index}_{audio_index}]")
+                outputs = "[v]" + "".join(f"[a{index}]" for index in range(audio_count))
+                filters.append("".join(joined) + f"concat=n={len(group)}:v=1:a={audio_count}{outputs}")
+                command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-copyts",
+                           "-progress", progress_file]
+                for index in group:
+                    command += [*(["-threads", "2"] if len(group) > 4 else []), "-i", files[index]]
+                command += ["-filter_complex", ";".join(filters), "-map", "[v]"]
+                for index in range(audio_count):
+                    command += ["-map", f"[a{index}]"]
+                command += ["-map_metadata", "-1", "-map_chapters", "-1",
+                            "-c:v", video_codec, "-pix_fmt", pixel_format,
+                            "-c:a", audio_codec]
+                for index, stream in enumerate(output_audio):
+                    for key in ("language", "title"):
+                        value = (stream.get("tags") or {}).get(key)
+                        if value:
+                            command += [f"-metadata:s:a:{index}", f"{key}={value}"]
+                    flags = "+".join(key for key, value in (stream.get("disposition") or {}).items() if value)
+                    command += [f"-disposition:a:{index}", flags or "0", f"-ac:a:{index}", str(layouts[index][0])]
+                if video_codec == "mpeg4":
+                    command += ["-q:v", str(max(1, min(31, round(float(video_params.get("crf", 24)) / 6))))]
+                else:
+                    command += ["-crf", str(video_params.get("crf", 23))]
+                if video_codec in {"libx264", "libx265", "libsvtav1"}:
+                    command += ["-preset", str(video_params.get("preset", "medium"))]
+                if video_codec in {"libx264", "libx265"}:
+                    if video_params.get("profile"):
+                        command += ["-profile:v", str(video_params["profile"])]
+                    if video_params.get("level"):
+                        command += ["-level:v", str(video_params["level"])]
+                if video_codec == "libvpx-vp9":
+                    command += ["-b:v", "0"]
+                if audio_params.get("bitrate"):
+                    command += ["-b:a", str(audio_params["bitrate"])]
+                if audio_codec == "libopus" and audio_params.get("vbr") is False:
+                    command += ["-vbr", "off"]
+                command += ["-ar", str(sample_rate), part]
+                # A long season on a small server can encode for days; the task can still be cancelled.
+                code, diagnostic = await _run(command, listener, timeout=float("inf"), progress=_progress(
+                    listener, 90 * done / total, 90 * (done + seconds) / total, log=progress_file, seconds=seconds))
+                if code:
+                    raise ValueError(f"Continuous merge encoding failed: {diagnostic or code}")
+                done += seconds
+            if count > 1:
+                part_probes = [await _json_command(
+                    ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-show_data_hash", "sha256", "-of", "json", part], listener,
+                ) for part in parts]
+                report, listener.merge_progress = getattr(listener, "merge_progress", None), None
+                try:
+                    result, error = await merge_copy(listener, parts, av_file, part_probes)
+                finally:
+                    listener.merge_progress = report
+                if not result:
+                    raise ValueError(error)
+                for part in parts:
+                    os.remove(part)
+                joined_probe = await _json_command(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", av_file], listener)
+                starts = [
+                    _chapter_timestamp(chapter["start_time"]) + starts[index] - starts[group[0]]
+                    for group, chapter in zip(groups, joined_probe["chapters"], strict=True) for index in group
+                ]
             result, error = await merge_copy(
                 listener, files, output_file, probes, sidecars=sidecars,
                 av_override=av_file, starts_override=starts,

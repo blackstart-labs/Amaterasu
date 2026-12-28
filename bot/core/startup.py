@@ -38,7 +38,7 @@ from .runtime_paths import (
     ensure_sabnzbd_runtime_config,
 )
 from .tg_client import TgClient, db_partition_id
-from .torrent_manager import TorrentManager
+from .torrent_manager import TorrentManager, aria2_secret
 
 
 def _qbit_password():
@@ -394,10 +394,7 @@ async def update_variables():
             x = x.lstrip(".")
             excluded_extensions.append(x.strip().lower())
 
-    if Config.BLACKLISTED_KEYWORDS:
-        kw_list = Config.BLACKLISTED_KEYWORDS.split()
-        for x in kw_list:
-            blacklisted_keywords.append(x.strip().lower())
+    blacklisted_keywords[:] = str(Config.BLACKLISTED_KEYWORDS or "").lower().split()
 
     if Config.GDRIVE_ID:
         drives_names.append("Main")
@@ -491,6 +488,7 @@ async def start_web_server():
     proc_env["FILETOLINK_PREFETCH_CHUNKS"] = str(
         Config.FILETOLINK_PREFETCH_CHUNKS
     )
+    proc_env["AMATERASU_WEB_PROCESS"] = "1"
     # Resolve bind address from BIND_TO_LOOPBACK (Phase 0.1).
     # Config.BIND_ADDRESS is still respected as an explicit override for
     # advanced operators. Priority: explicit BIND_ADDRESS > BIND_TO_LOOPBACK
@@ -562,7 +560,10 @@ async def load_configurations():
     if not Config.DISABLE_NZB:
         sabnzbd_config = ensure_sabnzbd_runtime_config()
         setpkgs_args.extend([BinConfig.SABNZBD_NAME, str(sabnzbd_config)])
-    proc = await create_subprocess_exec(*setpkgs_args)
+    proc = await create_subprocess_exec(
+        *setpkgs_args,
+        env={**_environ, "ARIA2_RPC_SECRET": aria2_secret() or ""},
+    )
     if await proc.wait() != 0:
         raise RuntimeError("setpkgs.sh failed to start required download services")
 
@@ -594,4 +595,3 @@ async def load_configurations():
         await TorrentManager._auth_qbit()
 
     await start_web_server()
-    await create_subprocess_shell("python3 cron_boot.py")

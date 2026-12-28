@@ -1728,7 +1728,7 @@ def _terabox_page_tokens(html_text):
 def _terabox_resolution_reason(error):
     if isinstance(error, DirectDownloadLinkException):
         reason = str(error).removeprefix("ERROR: ")
-        return " ".join(reason.split())[:160]
+        return " ".join(reason.split())
     return error.__class__.__name__
 
 

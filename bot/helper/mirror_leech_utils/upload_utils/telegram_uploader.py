@@ -58,7 +58,11 @@ from ...ext_utils.media_utils import (
     get_multiple_frames_thumbnail,
     get_video_thumbnail,
 )
-from ...ext_utils.smart_autorename import smart_caption_context, split_media_filename
+from ...ext_utils.smart_autorename import (
+    apply_split_suffix,
+    smart_caption_context,
+    split_media_filename,
+)
 from ...ext_utils.status_utils import get_readable_file_size, get_readable_time
 from ...ext_utils.telegram_destinations import parse_leech_dump_destinations
 from ...ext_utils.tmdb_utils import get_auto_thumbnail
@@ -469,42 +473,39 @@ class TelegramUploader:
         lsuffix = self._lsuffix
         lcaption = self._lcaption
 
-        smart = smart_caption_context(
-            self._listener.file_details,
-            pre_file_,
-            self._smart_autorename,
-            prefix=self._lprefix,
-            suffix=self._lsuffix,
-        )
-        orig_filename = smart["orig_filename"]
+        smart = smart_caption_context(self._listener.file_details, pre_file_)
         smart_meta = smart["smart_meta"]
-        smartcaption_val = smart["smartcaption"]
-        if self._smart_autorename and smartcaption_val:
-            cap_file_ = smartcaption_val
-        elif self._smart_autorename and orig_filename:
-            cap_file_ = orig_filename
+        if self._smart_autorename:
+            cap_file_ = smart["smartcaption"]
         else:
             cap_file_ = pre_file_
+        # "<" is legal in file names but would open a tag in the caption.
+        cap_file_ = cap_file_.replace("<", "&lt;")
 
         if lprefix:
-            cap_file_ = lprefix.replace(r"\s", " ") + cap_file_
+            html_prefix = lprefix.replace(r"\s", " ")
             lprefix = re_sub(r"<.*?>", "", lprefix).replace(r"\s", " ")
+            if smart_meta:
+                # The smart caption already carries the plain affixes.
+                cap_file_ = cap_file_.removeprefix(lprefix)
+            cap_file_ = html_prefix + cap_file_
             if not file_.startswith(lprefix):
                 file_ = f"{lprefix}{file_}"
 
         if lsuffix:
-            split_stem, split_ext, split_part = split_media_filename(cap_file_)
-            if split_part:
-                cap_file_ = (
-                    split_stem + lsuffix.replace(r"\s", " ") + split_ext + split_part
-                )
-            else:
-                name, ext = ospath.splitext(cap_file_)
-                cap_file_ = name + lsuffix.replace(r"\s", " ") + ext
+            html_suffix = lsuffix.replace(r"\s", " ")
             lsuffix = re_sub(r"<.*?>", "", lsuffix).replace(r"\s", " ")
+            split_stem, split_ext, split_part = split_media_filename(cap_file_)
+            if not split_part:
+                split_stem, split_ext = ospath.splitext(cap_file_)
+            if smart_meta:
+                split_stem = split_stem.removesuffix(lsuffix)
+            cap_file_ = apply_split_suffix(
+                split_stem + html_suffix + split_ext, split_part
+            )
 
         cap_mono = apply_leech_font(cap_file_, self._lfont)
-        if self._smart_autorename and (orig_filename or smartcaption_val):
+        if self._smart_autorename:
             cap_mono = f"<blockquote>{cap_mono}</blockquote>"
 
         media_id_info = (
@@ -546,13 +547,16 @@ class TelegramUploader:
                 def __missing__(self, key):
                     return f"{{{key}}}"
 
+            smart_meta = {k: v.replace("<", "&lt;") for k, v in smart_meta.items()}
             cap_mono = parts[0].format_map(SafeDict(
-                filename=file_ if self._smart_autorename else cap_file_,
-                orig_filename=smart["display_orig"],
-                smart_filename=pre_file_,
-                smartcaption=smartcaption_val,
-                smartcaptionv1=smart["smartcaptionv1"],
-                smartcaptionv2=smart["smartcaptionv2"],
+                filename=(
+                    file_.replace("<", "&lt;") if self._smart_autorename else cap_file_
+                ),
+                orig_filename=smart["display_orig"].replace("<", "&lt;"),
+                smart_filename=pre_file_.replace("<", "&lt;"),
+                smartcaption=smart["smartcaption"].replace("<", "&lt;"),
+                smartcaptionv1=smart["smartcaptionv1"].replace("<", "&lt;"),
+                smartcaptionv2=smart["smartcaptionv2"].replace("<", "&lt;"),
                 show_name=smart_meta.get("show_name", ""),
                 season=smart_meta.get("season", ""),
                 episode=smart_meta.get("episode", ""),
@@ -621,7 +625,12 @@ class TelegramUploader:
             name_parts = (name, name[: 64 - len(ext)], ext)
             file_ = f"{name_parts[1]}{ext}"
         elif lsuffix:
-            name, ext = ospath.splitext(file_)
+            # Keep ".part001.mkv" / ".mkv.001" whole: players and joiners need it.
+            name, ext, split_part = split_media_filename(file_)
+            if split_part:
+                ext = file_[len(name) :]
+            else:
+                name, ext = ospath.splitext(file_)
             file_ = f"{name}{lsuffix}{ext}"
             name_parts = (name, name, f"{lsuffix}{ext}")
         else:
@@ -664,15 +673,21 @@ class TelegramUploader:
         for msg in messages:
             if key == "videos":
                 input_media = InputMediaVideo(
-                    media=msg.video.file_id, caption=msg.caption
+                    media=msg.video.file_id,
+                    caption=msg.caption,
+                    caption_entities=msg.caption_entities,
                 )
             elif key == "audios" and msg.audio:
                 input_media = InputMediaDocument(
-                    media=msg.audio.file_id, caption=msg.caption
+                    media=msg.audio.file_id,
+                    caption=msg.caption,
+                    caption_entities=msg.caption_entities,
                 )
             else:
                 input_media = InputMediaDocument(
-                    media=msg.document.file_id, caption=msg.caption
+                    media=msg.document.file_id,
+                    caption=msg.caption,
+                    caption_entities=msg.caption_entities,
                 )
             rlist.append(input_media)
         return rlist
@@ -868,9 +883,11 @@ class TelegramUploader:
                         f"Make sure bot has message delete permission: {e}"
                     )
                     continue
-            if self._bot_pm or private_output:
+            if (
+                self._bot_pm or private_output
+            ) and copy_from_chat != self._listener.user_id:
                 try:
-                    await _call_with_flood_retry(
+                    pm_copy = await _call_with_flood_retry(
                         TgClient.bot.copy_message,
                         chat_id=self._listener.user_id,
                         from_chat_id=copy_from_chat,
@@ -887,6 +904,13 @@ class TelegramUploader:
                         and not in_dump
                     ):
                         pm_only_originals.append((copy_from_chat, copy_from_msg))
+                        # The group original goes away; the file list must not
+                        # link to it.
+                        entry["chat_id"] = self._listener.user_id
+                        entry["msg_id"] = pm_copy.id
+                        entry["link"] = (
+                            f"https://t.me/pm/{self._listener.user_id}/{pm_copy.id}"
+                        )
                 except Exception as err:
                     if not self._listener.is_cancelled:
                         err_msg = str(err)
@@ -1489,8 +1513,11 @@ class TelegramUploader:
                     )
                 )
 
+            orig_name = smart_caption_context(self._listener.file_details, file)[
+                "display_orig"
+            ]
             if not is_image and thumb is None:
-                file_name = ospath.splitext(file)[0]
+                file_name = ospath.splitext(orig_name)[0]
                 thumb_path = f"{self._path}/yt-dlp-thumb/{file_name}.jpg"
                 if await aiopath.isfile(thumb_path):
                     thumb = thumb_path
@@ -1515,7 +1542,7 @@ class TelegramUploader:
             ):
                 thumb = await self._optional_upload_metadata(
                     get_auto_thumbnail(
-                        file or self._listener.name,
+                        orig_name,
                         force_document or self._listener.as_doc,
                     ),
                     "TMDb auto thumbnail",

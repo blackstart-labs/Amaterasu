@@ -100,11 +100,12 @@ async def test_smart_lock_ignores_duplicate_release():
 @pytest.mark.asyncio
 async def test_nzb_cleanup_falls_back_even_when_history_cleanup_raises():
     tree = ast.parse(source("bot/helper/listeners/nzb_listener.py"))
-    function = next(
+    functions = [
         node
         for node in tree.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_remove_job"
-    )
+        if isinstance(node, ast.AsyncFunctionDef)
+        and node.name in ("_remove_job", "_release_par2_lock")
+    ]
     calls = []
 
     class Client:
@@ -130,7 +131,7 @@ async def test_nzb_cleanup_falls_back_even_when_history_cleanup_raises():
         "sabnzbd_client": Client(),
     }
     exec(
-        compile(ast.Module([function], type_ignores=[]), "nzb_listener.py", "exec"),
+        compile(ast.Module(functions, type_ignores=[]), "nzb_listener.py", "exec"),
         namespace,
     )
 

@@ -1,7 +1,7 @@
+from ...ext_utils.links_utils import is_gdrive_id
 from ...ext_utils.status_utils import (
     EngineStatus,
     MirrorStatus,
-    get_raw_file_size,
     get_readable_file_size,
     get_readable_time,
 )
@@ -19,14 +19,15 @@ class StagedQbitStatus:
             return self._engines.STATUS_QBIT
         if self.listener.is_leech:
             return self._engines.STATUS_TGRAM
-        uploader = self.coordinator.active_uploader
-        if self.listener.staged_drive_root or (
-            uploader is not None and uploader.__class__.__name__ == "GoogleDriveUpload"
-        ):
+        if is_gdrive_id(self.listener.up_dest):
             return self._engines.STATUS_GDAPI
         return self._engines.STATUS_RCLONE
 
     async def status(self):
+        if self.coordinator.phase == "Queued for upload":
+            return MirrorStatus.STATUS_QUEUEUP
+        if self.coordinator.phase == "Queued for next batch":
+            return MirrorStatus.STATUS_QUEUEDL
         return (
             MirrorStatus.STATUS_UPLOAD
             if "Uploading" in self.coordinator.phase
@@ -56,8 +57,9 @@ class StagedQbitStatus:
         if hasattr(uploader, "processed_bytes"):
             value = uploader.processed_bytes
             return int(value) if isinstance(value, (int, float)) else 0
-        if hasattr(uploader, "transferred_size"):
-            return get_raw_file_size(uploader.transferred_size)
+        if hasattr(uploader, "percentage"):
+            batch = sum(item.size for item in self.coordinator.current_batch)
+            return int(batch * float(uploader.percentage.rstrip("%")) / 100)
         return 0
 
     def processed_bytes(self):

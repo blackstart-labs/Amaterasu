@@ -309,6 +309,7 @@ async def test_gdrive_clone_respects_explicit_token_preference(
         ffmpeg_cmds=None,
         _prepare_leech_dumps=AsyncMock(),
         is_token_exists=AsyncMock(),
+        _check_user_input=AsyncMock(),
     )
     task.get_token_path = lambda value: get_token_path(task, value)
     if preference is not None:
@@ -2207,6 +2208,31 @@ async def test_hyperdl_success_resets_transient_helper_failure_budget(monkeypatc
     assert await downloader._pipeline_fetch(1, "location", 0, 4096, SimpleNamespace(dc_id=2), 1024, 1) == set()
     assert downloader._do_req.await_count == 8
     assert downloader._obj._processed_bytes == 4096
+
+
+@pytest.mark.asyncio
+async def test_hyperdl_requests_wait_for_the_memory_budget(monkeypatch):
+    from bot.helper.ext_utils import hyperdl_utils
+    from bot.helper.ext_utils.mem_guard import Budget
+
+    budget = Budget()
+    budget.resize(2048)
+    monkeypatch.setattr(hyperdl_utils, "budget", budget)
+    downloader = _pipeline_downloader()
+    downloader.pipeline_depth = 8
+    active = peak = 0
+
+    async def request(*_args):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.001)
+        active -= 1
+        return b"x" * 1024
+
+    downloader._do_req = request
+    assert await downloader._pipeline_fetch(1, "location", 0, 16384, SimpleNamespace(dc_id=2), 1024, 1) == set()
+    assert peak <= 2 and budget.used == 0 and budget.peak <= 2048
 
 
 @pytest.mark.asyncio

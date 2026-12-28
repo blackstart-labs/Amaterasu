@@ -232,7 +232,7 @@ def resolve_clone_destinations(requested, dumps, saved=None, fallback="", user_i
     """Resolve Telegram clone targets into unique ``(chat_id, topic_id)`` pairs.
 
     ``requested`` is the ``-ud`` value: comma or space separated names from the
-    user's Leech Dumps (``all`` picks every dump) or raw ``id``/``@username``/
+    user's Leech Dumps (``all`` picks every dump) or Clone Settings, or raw ``id``/``@username``/
     ``pm``/``id|topic`` targets. Without it the user's saved clone destinations
     are used, then ``fallback`` (the owner's LEECH_DUMP_CHAT).
     """
@@ -240,17 +240,21 @@ def resolve_clone_destinations(requested, dumps, saved=None, fallback="", user_i
         " ".join(name.split()).casefold(): (chat_id, topic_id)
         for name, chat_id, topic_id in dumps
     }
+    saved = saved if isinstance(saved, dict) else {}
+    saved_by_name = {
+        " ".join(str(name).split()).casefold(): value for name, value in saved.items()
+    }
     requested = " ".join(str(requested or "").split())
     if requested.casefold() == "all":
         items = list(by_name.values())
-    elif requested.casefold() in by_name:
+    elif requested.casefold() in {**by_name, **saved_by_name}:
         items = [requested]
     elif "," in requested:
         items = [part.strip() for part in requested.split(",") if part.strip()]
     elif requested:
         items = requested.split()
     else:
-        items = list(saved.values()) if isinstance(saved, dict) else []
+        items = list(saved.values())
         if not items and fallback:
             items = [fallback]
     if not items:
@@ -264,10 +268,13 @@ def resolve_clone_destinations(requested, dumps, saved=None, fallback="", user_i
         if isinstance(item, tuple):
             seat = item
         else:
-            seat = by_name.get(str(item).strip().casefold())
+            name = str(item).strip().casefold()
+            seat = by_name.get(name)
             if seat is None:
                 try:
-                    seat = parse_leech_dump_destination(item, user_id)
+                    seat = parse_leech_dump_destination(
+                        saved_by_name.get(name, item), user_id
+                    )
                 except ValueError:
                     available = ", ".join(html_escape(entry[0]) for entry in dumps) or "None"
                     raise ValueError(

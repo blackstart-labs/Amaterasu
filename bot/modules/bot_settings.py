@@ -421,6 +421,7 @@ DEFAULT_DESP = {
     "SEEDR_EMAIL": "Seedr account email for magnet mirroring.",
     "SEEDR_PASSWORD": "Seedr account password.",
     "SEEDR_DELETE_FOLDER": "Delete folder from Seedr after downloading locally. Default: False.",
+    "AUTO_RESTART": "Restart every day at 06:00, once no task is running. Default: True.",
     "TIMEZONE": "Timezone for messages and the daily 06:00 auto restart. Default: Asia/Dhaka.",
     "USER_MAX_TASKS": "Max concurrent tasks per user. 0 = unlimited.",
     "USER_TIME_INTERVAL": "Cooldown between tasks per user in seconds. 0 = disabled.",
@@ -481,7 +482,6 @@ PROTECTED_VARS = {
     "TELEGRAM_API",
     "TELEGRAM_HASH",
     "TG_PROXY",
-    "URL_SHORTENER_API_KEY",
     "USER_SESSION_STRING",
     "VIKINGFILE_HASH",
     "WEB_ACCESS_PASSWORD",
@@ -494,6 +494,42 @@ RESTART_VARS = {
 }
 
 HIDDEN_VARS = {"PORT"}
+
+# Whoever changes these can take over the bot, so sudo users only see them.
+OWNER_ONLY_VARS = {
+    "BOT_TOKEN",
+    "DATABASE_URL",
+    "OWNER_ID",
+    "UPSTREAM_BRANCH",
+    "UPSTREAM_REPO",
+}
+# Private files a sudo user may change. Others (config.py, code) can take over the bot.
+SUDO_FILES = {
+    ".netrc",
+    "accounts.zip",
+    "categories.txt",
+    "cookies.txt",
+    "list_drives.txt",
+    "netrc",
+    "rclone.conf",
+    "shortener.txt",
+    "terabox.txt",
+    "token.pickle",
+}
+
+
+def _needs_owner(data, view_state):
+    """Whether this /bsetting button changes something reserved for the owner."""
+    action, key = data[1], data[2] if len(data) > 2 else ""
+    if action == "push":
+        return key not in SUDO_FILES
+    if action == "qbitvar" and key.startswith("autorun"):  # runs a program
+        return view_state == "edit"
+    if key not in OWNER_ONLY_VARS or action == "showvar":
+        return False
+    if action == "editvar":
+        return len(data) > 3
+    return action != "botvar" or view_state == "edit"
 
 FILETOLINK_WEB_VARS = {
     "FILETOLINK_ADAPTIVE_STREAMING",
@@ -515,6 +551,7 @@ CONFIG_CATEGORIES = {
             "OWNER_ID",
             "DATABASE_URL",
             "DEFAULT_LANG",
+            "AUTO_RESTART",
             "TIMEZONE",
             "CMD_SUFFIX",
             "SET_COMMANDS",
@@ -562,8 +599,6 @@ CONFIG_CATEGORIES = {
             "MEDIA_STORE",
             "SHORTEN_ENABLED",
             "SHORTEN_MEDIA_LINKS",
-            "URL_SHORTENER_API_KEY",
-            "URL_SHORTENER_SITE",
         ),
     ),
     "hyper": (
@@ -637,12 +672,6 @@ CONFIG_CATEGORIES = {
             "RSS_SIZE_LIMIT",
             "USER_DAILY_QUOTA_GB",
             "USER_MONTHLY_QUOTA_GB",
-            "GLOBAL_RATE_LIMIT",
-            "MAX_GLOBAL_REQUESTS_PER_MINUTE",
-            "RATE_LIMIT_ENABLED",
-            "MAX_FILES_PER_PERIOD",
-            "RATE_LIMIT_PERIOD_MINUTES",
-            "MAX_QUEUE_SIZE",
             "MAX_BATCH_FILES",
         ),
     ),
@@ -668,11 +697,6 @@ CONFIG_CATEGORIES = {
             "RCLONE_SERVE_PORT",
             "RCLONE_SERVE_USER",
             "RCLONE_SERVE_PASS",
-            "RCLONE_SFTP_REMOTE",
-            "RCLONE_WEBDAV_REMOTE",
-            "RCLONE_B2_REMOTE",
-            "RCLONE_ONEDRIVE_REMOTE",
-            "RCLONE_DROPBOX_REMOTE",
         ),
     ),
     "downloads": (
@@ -745,8 +769,6 @@ CONFIG_CATEGORIES = {
             "SUDO_USERS",
             "FORCE_SUB_IDS",
             "BANNED_CHANNELS",
-            "TOKEN_ENABLED",
-            "TOKEN_TTL_HOURS",
             "VERIFY_TIMEOUT",
             "LOGIN_PASS",
             "WEB_ACCESS_PASSWORD",
@@ -813,9 +835,6 @@ CONFIG_CATEGORIES = {
             "AUTO_UPDATE",
             "UPDATE_PKGS",
             "LOG_FORMAT",
-            "SLEEP_THRESHOLD",
-            "WORKERS",
-            "PING_INTERVAL",
             "KUMA_URL",
             "MEM_BUDGET",
             "MEM_DEEP_STATS",
@@ -886,7 +905,7 @@ ONOFF_VARS = [
 ]
 
 
-async def get_buttons(key=None, edit_type=None, edit_mode=False):
+async def get_buttons(key=None, edit_type=None, edit_mode=False, reveal=False):
     buttons = ButtonMaker()
     if key is None:
         buttons.data_button("✦ CONFIG VARIABLES", "botset var")
@@ -925,6 +944,8 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
                 msg += "Restart required for this edit to take effect! You will not see the changes in bot vars, the edit will be in database only!\n\n"
             import json
             val = Config.get(key)
+            if _is_protected_variable(key) and not reveal:
+                val = "<hidden>"
             if isinstance(val, dict):
                 val_str = f"\n<pre><code class='language-python'>{json.dumps(val, indent=4)}</code></pre>\n"
             else:
@@ -976,7 +997,7 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
             value = Config.get(key)
             if value == "":
                 value = "None"
-            elif _is_protected_variable(key):
+            elif _is_protected_variable(key) and not reveal:
                 value = "<hidden>"
             msg += (
                 f"<b>Current value</b> : "
@@ -1272,7 +1293,10 @@ async def get_buttons(key=None, edit_type=None, edit_mode=False):
 
 
 async def update_buttons(message, key=None, edit_type=None, edit_mode=False):
-    msg, button = await get_buttons(key, edit_type, edit_mode)
+    # Every member of a group can read this message, so secrets are only written
+    # into the owner's own PM, whose chat id is the owner's user id.
+    reveal = message.chat.id == Config.OWNER_ID
+    msg, button = await get_buttons(key, edit_type, edit_mode, reveal)
     await edit_message(message, msg, button)
 
 
@@ -1281,6 +1305,21 @@ async def _apply_filetolink_web_tuning():
         environ[key] = str(Config.get(key))
     await (await create_subprocess_exec("pkill", "-9", "-f", "gunicorn")).wait()
     await start_web_server()
+
+
+# Text settings whose value may be all digits and must not become a number.
+_TEXT_VARS = {
+    "ALLDEBRID_API_KEY",
+    "SEEDR_EMAIL",
+    "SEEDR_PASSWORD",
+    "AUTO_LEECH_CHATS",
+    "CLONE_EXCLUDED_EXTENSIONS",
+    "JACKETT_API_KEY",
+    "JACKETT_URL",
+    "RCLONE_REMOTE",
+    "REMOTE_BASE_PATH",
+    "TMDB_ACCESS_TOKEN",
+}
 
 
 @new_task
@@ -1376,7 +1415,7 @@ async def edit_variable(_, message, pre_message, key):
         value = str(value)
     elif key == "DEBRID_LINK_API":
         value = str(value)
-    elif key in ("ALLDEBRID_API_KEY", "SEEDR_EMAIL", "SEEDR_PASSWORD"):
+    elif key in _TEXT_VARS:
         value = str(value)
     elif key == "ALLDEBRID_NO_SEED_TIMEOUT":
         try:
@@ -1419,8 +1458,14 @@ async def edit_variable(_, message, pre_message, key):
                 return
     if not isinstance(value, (str, int, float, bool, list, dict, type(None))):
         value = str(value)
+    # Config.set would silently keep the old value for these.
+    default = DEFAULT_CONFIG.get(key)
+    if type(default) in (int, dict) and not isinstance(value, type(default)):
+        kind = "a whole number" if type(default) is int else "a dict like {'key': 'value'}"
+        await send_message(message, f"Invalid value! {key} must be {kind}.")
+        return await update_buttons(pre_message, "var")
     Config.set(key, value)
-    if key in FILETOLINK_WEB_VARS:
+    if key in FILETOLINK_WEB_VARS or type(default) in (bool, list):
         value = Config.get(key)
     if key == "CMD_SUFFIX":
         value = Config.CMD_SUFFIX
@@ -1467,7 +1512,7 @@ async def edit_variable(_, message, pre_message, key):
         await jdownloader.boot()
     elif key == "RSS_DELAY":
         add_job()
-    elif key == "TIMEZONE":
+    elif key in ("TIMEZONE", "AUTO_RESTART"):
         schedule_auto_restart()
     elif key == "USENET_SERVERS":
         for s in value:
@@ -1612,14 +1657,22 @@ async def _handle_service_toggle(key, disabled):
 
 @new_task
 async def show_var_value(_, query, key):
-    value = "<hidden>" if _is_protected_variable(key) else f"{Config.get(key)}"
+    protected = _is_protected_variable(key)
+    if protected and query.from_user.id != Config.OWNER_ID:
+        value = "<hidden>"
+    else:
+        value = f"{Config.get(key)}"
     if value == "":
         value = "None"
     if len(value) > 200:
         await query.answer()
         with BytesIO(str.encode(value)) as out_file:
             out_file.name = f"{key}.txt"
-            await send_file(query.message, out_file)
+            if protected:
+                # A file in a group would show the secret to every member.
+                await TgClient.bot.send_document(Config.OWNER_ID, out_file)
+            else:
+                await send_file(query.message, out_file)
     else:
         await query.answer(value, show_alert=True)
 
@@ -1776,6 +1829,12 @@ async def sync_jdownloader():
 @new_task
 async def update_private_file(_, message, pre_message, key, new_file=False):
     handler_dict[message.chat.id] = False
+    name = message.document.file_name if message.document else message.text or ""
+    name = (name or "").split("\n", 1)[0].strip()
+    user = message.from_user or message.sender_chat
+    if user.id != Config.OWNER_ID and name not in SUDO_FILES:
+        await send_message(message, "Only the owner can change this file.")
+        return await update_buttons(pre_message, key)
     if not message.media and (file_name := message.text):
         if new_file:
             file_name, content = file_name.split("\n", 1)
@@ -1913,6 +1972,8 @@ async def event_handler(client, query, pfunc, rfunc, document=False):
 async def edit_bot_settings(client, query):
     data = query.data.split()
     message = query.message
+    if _needs_owner(data, state) and query.from_user.id != Config.OWNER_ID:
+        return await query.answer("Only the owner can change this.", show_alert=True)
     handler_dict[message.chat.id] = False
     if data[1] == "close":
         await query.answer()
@@ -2081,7 +2142,7 @@ async def edit_bot_settings(client, query):
             await _apply_filetolink_web_tuning()
         elif data[2].startswith("CLOUDFLARE_TUNNEL_"):
             await cloudflare_tunnel_booter()
-        elif data[2] == "TIMEZONE":
+        elif data[2] in ("TIMEZONE", "AUTO_RESTART"):
             schedule_auto_restart()
     elif data[1] == "resetnzb":
         await query.answer()
@@ -2164,16 +2225,7 @@ async def edit_bot_settings(client, query):
         rfunc = partial(update_buttons, message, "var")
         await event_handler(client, query, pfunc, rfunc)
     elif data[1] == "botvar" and state == "view":
-        value = f"{Config.get(data[2])}"
-        if len(value) > 200:
-            await query.answer()
-            with BytesIO(str.encode(value)) as out_file:
-                out_file.name = f"{data[2]}.txt"
-                await send_file(message, out_file)
-            return
-        elif value == "":
-            value = None
-        await query.answer(f"{value}", show_alert=True)
+        await show_var_value(client, query, data[2])
     elif data[1] == "editvar":
         await query.answer()
         key = data[2]

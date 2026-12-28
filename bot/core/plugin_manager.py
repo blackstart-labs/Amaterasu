@@ -2,7 +2,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import sys
-from asyncio import Lock
+from asyncio import Lock, create_task, sleep
 from dataclasses import dataclass, field
 from pathlib import Path
 from re import match as re_match
@@ -309,7 +309,10 @@ class PluginBase:
         return True
 
     def get_config(self, key, default=None):
-        return (self.config or {}).get(key, default)
+        if key in (self.config or {}):
+            return self.config[key]
+        schema = self.manifest.config_schema if self.manifest else {}
+        return (schema.get(key) or {}).get("default", default)
 
 
 @dataclass
@@ -356,6 +359,7 @@ class PluginManager:
         self.installer = None
         self._lock = Lock()
         self._quiet = False
+        self._menu_task = None
         self.plugins_dir = self._resolve_dir()
         try:
             self.plugins_dir.mkdir(exist_ok=True)
@@ -420,7 +424,7 @@ class PluginManager:
             return None
 
     def available(self):
-        names = self.discover() + self.legacy_names()
+        names = dict.fromkeys(self.discover() + self.legacy_names())
         return [name for name in names if name not in self.records]
 
     async def set_autoload(self, name, value):
@@ -443,7 +447,7 @@ class PluginManager:
     def taken_commands(self, skip=None):
         from ..helper.telegram_helper.bot_commands import BotCommands
 
-        taken = {}
+        taken = {"start": "Start", "login": "Login"}
         for key, value in BotCommands._static_commands.items():
             for item in value if isinstance(value, list) else [value]:
                 taken[item] = key
@@ -453,6 +457,13 @@ class PluginManager:
             for item in rec.commands:
                 taken[item] = f"plugin {rec.name}"
         return taken
+
+    def _clash(self, manifest):
+        taken = self.taken_commands(skip=manifest.name)
+        for item in manifest.command_names():
+            if item in taken:
+                return f"/{item} is already used by {taken[item]}"
+        return ""
 
     def _ensure_namespace(self):
         if PKG not in sys.modules:
@@ -512,6 +523,21 @@ class PluginManager:
                     help_page_mod.help_string = help_mod.help_string
         except Exception as err:
             LOGGER.error(f"Plugin commands not refreshed: {err}", exc_info=True)
+        if self.bot is not None and Config.SET_COMMANDS:
+            if self._menu_task and not self._menu_task.done():
+                self._menu_task.cancel()
+            self._menu_task = create_task(self._sync_menu())
+
+    @staticmethod
+    async def _sync_menu():
+        # The pause folds a reload's unload and load into one Telegram call.
+        await sleep(2)
+        try:
+            from ..helper.telegram_helper.command_sync import sync_bot_commands
+
+            await sync_bot_commands()
+        except Exception as err:
+            LOGGER.error(f"Telegram command menu not updated: {err}")
 
     def _filter_for(self, access):
         return getattr(CustomFilters, ACCESS.get(access, "authorized"))
@@ -622,10 +648,9 @@ class PluginManager:
             return False, "missing dependencies: " + ", ".join(missing)
 
         state = self.states.get(name, {})
-        clash = self.taken_commands(skip=name)
-        for item in manifest.command_names():
-            if item in clash:
-                return False, f"/{item} is already used by {clash[item]}"
+        clash = self._clash(manifest)
+        if clash:
+            return False, clash
 
         try:
             module = self._import(name, manifest, plugin_dir)
@@ -704,6 +729,15 @@ class PluginManager:
             self._purge_modules(name)
             return False, "no plugin class with PLUGIN_INFO found"
         manifest = legacy_manifest(name, info)
+        missing = missing_dependencies(manifest.python_dependencies)
+        problem = (
+            "missing dependencies: " + ", ".join(missing)
+            if missing
+            else self._clash(manifest)
+        )
+        if problem:
+            self._purge_modules(name)
+            return False, problem
         rec = PluginRecord(
             manifest=manifest,
             path=self.legacy_file(name),
@@ -746,18 +780,23 @@ class PluginManager:
             except Exception as err:
                 LOGGER.error(f"Plugin {name}: on_unload failed: {err}", exc_info=True)
         self.records.pop(name, None)
+        from ..helper.ext_utils.mem_guard import forget_caches
+
+        forget_caches(f"{PKG}.{name}")
         self._purge_modules(name)
         self._refresh_commands()
         return True, ""
 
+    def _note(self, name, ok, err):
+        if ok:
+            self.errors.pop(name, None)
+        else:
+            self.errors[name] = err
+        return ok, err
+
     async def load(self, name, **kwargs):
         async with self._lock:
-            ok, err = await self._do_load(name, **kwargs)
-            if ok:
-                self.errors.pop(name, None)
-            else:
-                self.errors[name] = err
-            return ok, err
+            return self._note(name, *await self._do_load(name, **kwargs))
 
     async def unload(self, name):
         async with self._lock:
@@ -780,14 +819,15 @@ class PluginManager:
             config = dict(rec.config) if rec else None
             if rec is not None:
                 await self._do_unload(name)
-            return await self._do_load(
+            result = await self._do_load(
                 name, enabled=enabled, source=source, url=url, config=config
             )
+            return self._note(name, *result)
 
     async def _do_enable(self, name):
         rec = self.records.get(name)
         if rec is None:
-            ok, err = await self._do_load(name, enabled=True)
+            ok, err = self._note(name, *await self._do_load(name, enabled=True))
             if ok:
                 await self._store(name, enabled=True)
             return ok, err
@@ -910,7 +950,7 @@ class PluginManager:
             if rec.instance is not None:
                 rec.instance.config = rec.config
                 try:
-                    await rec.instance.on_configure(dict(rec.config))
+                    await rec.instance.on_configure(self.effective_config(name))
                 except Exception as err:
                     LOGGER.error(f"Plugin {name}: on_configure failed: {err}")
             await self._store(name)
@@ -930,6 +970,10 @@ class PluginManager:
             rec.config = {}
             if rec.instance is not None:
                 rec.instance.config = rec.config
+                try:
+                    await rec.instance.on_configure(self.effective_config(name))
+                except Exception as err:
+                    LOGGER.error(f"Plugin {name}: on_configure failed: {err}")
             await self._store(name)
             try:
                 from ..helper.ext_utils.db_handler import database
@@ -943,18 +987,26 @@ class PluginManager:
         try:
             from ..helper.ext_utils.db_handler import database
 
-            self.states = await database.get_plugins() or {}
+            self.states = await database.get_plugins() or self.states
         except Exception as err:
             LOGGER.error(f"Plugin states not read: {err}")
-            self.states = {}
         return self.states
+
+    def _wanted(self):
+        """Every plugin folder, plus single-file plugins the owner has enabled."""
+        found = self.discover()
+        return found + [
+            name
+            for name in self.legacy_names()
+            if name not in found and (self.states.get(name) or {}).get("autoload")
+        ]
 
     async def rescan(self):
         async with self._lock:
             before = set(self.records)
             if not self.plugins_dir.is_dir():
                 self.plugins_dir = self._resolve_dir()
-            found = self.discover()
+            found = self._wanted()
             self._quiet = True
             try:
                 for name in found:
@@ -995,8 +1047,18 @@ class PluginManager:
             return
         async with self._lock:
             await self.load_states()
-            found = self.discover()
+            found = self._wanted()
             self.errors.clear()
+            gone = sorted(
+                name
+                for name, state in self.states.items()
+                if name not in found and state.get("autoload", True)
+            )
+            if gone:
+                LOGGER.warning(
+                    f"Plugins no longer on disk (rebuilt container?): {', '.join(gone)}."
+                    " Install them again; their settings are kept."
+                )
             self._quiet = True
             loaded = 0
             try:

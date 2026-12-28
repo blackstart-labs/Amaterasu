@@ -1,16 +1,21 @@
-from asyncio import Event, gather, sleep, wait_for
+from asyncio import Event, Lock, gather, sleep, wait_for
+from collections import defaultdict
 from html import escape as html_escape
+from html import unescape
+from io import BytesIO
+from itertools import islice
 from random import choice
+from re import DOTALL, sub
 from re import compile as re_compile
 from re import match as re_match
 from re import search as re_search
-from re import sub
 from secrets import token_hex
 from time import time
 from urllib.parse import urlsplit
 
-from pyrogram.enums import ButtonStyle, ParseMode
+from pyrogram.enums import ButtonStyle, ChatMemberStatus, ChatType, ParseMode
 from pyrogram.errors import (
+    ChannelInvalid,
     EntityBoundsInvalid,
     FloodWait,
     MediaCaptionTooLong,
@@ -53,12 +58,21 @@ from ...core.tg_client import TgClient
 from ..ext_utils.bot_utils import SetInterval, download_image_url, fetch_drive_cat
 from ..ext_utils.exceptions import TgLinkException
 from ..ext_utils.status_utils import get_idle_status_message, get_readable_message
+from ..ext_utils.task_guard import is_sudo_user
 from .button_build import ButtonMaker
 from .inline_ui import style_inline_text
 
 GALLERY_ANIMATION_PREFIX = "animation:"
 GALLERY_DOCUMENT_PREFIX = "document:"
 _MAX_TELEGRAM_ATTEMPTS = 3
+_CAPTION_LIMIT = 1024
+_TEXT_LIMIT = 4096
+# Longer than this many messages: the first one, then everything as a file.
+_MAX_TEXT_PARTS = 5
+_HTML_TAG = re_compile(r"</?[a-zA-Z][^<>]*>")
+_HTML_TOKEN = re_compile(r"</?[a-zA-Z][^<>]*>|&#?\w+;|.", DOTALL)
+# (chat id, message id) -> messages holding the rest of its text.
+_extra_parts = {}
 
 
 def gallery_animation(media):
@@ -113,12 +127,89 @@ def _animation_file_id_is_document(error):
     )
 
 
-def _shorten_caption(text, limit=900):
-    text = sub(r"<[^>]+>", "", str(text))
-    suffix = "\n\n... (truncated)"
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit - len(suffix)]}{suffix}"
+def _telegram_length(text):
+    """Telegram counts UTF-16 units, without the HTML markup."""
+    return len(unescape(_HTML_TAG.sub("", text)).encode("utf-16-le")) // 2
+
+
+def split_html(text, first_limit=_TEXT_LIMIT):
+    """Yield all of ``text`` in parts Telegram accepts, each with balanced tags."""
+    limit, size = first_limit, 0
+    part, open_tags = [], []
+    # Where to cut, as (tokens before it, open tags): blank line, else newline.
+    card_end = line_end = None
+    for token in _HTML_TOKEN.findall(text):
+        if len(token) > 1 and token[0] == "<":
+            part.append(token)
+            if token[1] != "/":
+                open_tags.append(token)
+            elif open_tags:
+                open_tags.pop()
+            continue
+        width = _telegram_length(token)
+        if size + width > limit:
+            cut, tags = card_end or line_end or (len(part), list(open_tags))
+            closing = "".join(
+                f"</{re_match(r'<([a-zA-Z0-9-]+)', tag)[1]}>" for tag in reversed(tags)
+            )
+            yield "".join(part[:cut]) + closing
+            part = tags + part[cut:]
+            size = _telegram_length("".join(part))
+            limit, card_end, line_end = _TEXT_LIMIT, None, None
+        part.append(token)
+        size += width
+        if token == "\n" and size > limit // 2:  # noqa: S105
+            line_end = (len(part), list(open_tags))
+            if part[-2:] == ["\n", "\n"]:
+                card_end = line_end
+    if _HTML_TAG.sub("", "".join(part)).strip():
+        yield "".join(part)
+
+
+def _message_key(message):
+    return getattr(getattr(message, "chat", None), "id", None), getattr(
+        message, "id", None
+    )
+
+
+async def _send_rest(first, parts, text, block):
+    """Reply to ``first`` with the parts it could not hold."""
+    if not getattr(first, "id", None):
+        return
+    if len(parts) > _MAX_TEXT_PARTS:
+        links = sub(r"""<a href=["']([^"']+)["']>(.*?)</a>""", r"\2 (\1)", text)
+        with BytesIO(unescape(_HTML_TAG.sub("", links)).encode()) as out_file:
+            out_file.name = "full_text.txt"
+            extras = [await send_file(first, out_file, "Full text")]
+    else:
+        extras = [
+            await send_message(first, part, block=block, _attempt=2)
+            for part in parts[1:]
+        ]
+    # shortcut: kept in memory, so parts sent before a restart stay in the chat.
+    _extra_parts[_message_key(first)] = extras
+    if len(_extra_parts) > 1000:
+        del _extra_parts[next(iter(_extra_parts))]
+
+
+async def _replace_message(message, text, buttons, block, photo=None):
+    """Swap a message for a new one: Telegram cannot turn a photo into text."""
+    thread_id = getattr(message, "message_thread_id", None)
+    topic = {"message_thread_id": thread_id} if thread_id else {}
+    new_message = await send_message(
+        message.chat.id, text, buttons, block, photo, _attempt=2, **topic
+    )
+    if getattr(new_message, "id", None):
+        await delete_message(message)
+    return new_message
+
+
+async def answer_alert(query, text):
+    """Popup when it fits Telegram's 200 characters, otherwise a message."""
+    if len(text) <= 200:
+        return await query.answer(text, show_alert=True)
+    await query.answer()
+    return await send_message(query.message, html_escape(text))
 
 
 async def _send_text(message, text, buttons=None, **kwargs):
@@ -157,7 +248,8 @@ async def send_message(
     _attempt=1,
     **kwargs,
 ):
-    text = style_inline_text(text, has_buttons=buttons is not None)
+    if _attempt == 1:  # retries and continuation parts are already styled
+        text = style_inline_text(text, has_buttons=buttons is not None)
     original_media = photo
     try:
         if photo:
@@ -212,18 +304,31 @@ async def send_message(
                     _attempt=_attempt + 1,
                     **kwargs,
                 )
-            except MediaCaptionTooLong:
+            except MediaCaptionTooLong as error:
                 if _attempt >= _MAX_TELEGRAM_ATTEMPTS:
-                    return "Telegram rejected the shortened media caption"
-                return await send_message(
+                    return str(error)
+                # Bot images and thumbnails (not poster URLs) are decoration:
+                # the text in one piece is worth more.
+                if not str(original_media).startswith(("http://", "https://")):
+                    return await send_message(
+                        message, text, buttons, block, _attempt=_attempt + 1, **kwargs
+                    )
+                parts = list(
+                    islice(split_html(text, _CAPTION_LIMIT), _MAX_TEXT_PARTS + 1)
+                )
+                if len(parts) < 2:
+                    return str(error)
+                first = await send_message(
                     message,
-                    _shorten_caption(text),
+                    parts[0],
                     buttons,
                     block,
                     original_media,
                     _attempt=_attempt + 1,
                     **kwargs,
                 )
+                await _send_rest(first, parts, text, block)
+                return first
             except (
                 PhotoInvalidDimensions,
                 WebpageCurlFailed,
@@ -297,15 +402,14 @@ async def send_message(
     except MessageTooLong as error:
         if _attempt >= _MAX_TELEGRAM_ATTEMPTS:
             return str(error)
-        return await send_message(
-            message,
-            text[:3900],
-            buttons,
-            block,
-            original_media,
-            _attempt=_attempt + 1,
-            **kwargs,
+        parts = list(islice(split_html(text), _MAX_TEXT_PARTS + 1))
+        if len(parts) < 2:
+            return str(error)
+        first = await send_message(
+            message, parts[0], buttons, block, _attempt=_attempt + 1, **kwargs
         )
+        await _send_rest(first, parts, text, block)
+        return first
     except MessageEmpty as error:
         LOGGER.warning("Telegram rejected an empty message for %r", message)
         return str(error)
@@ -344,7 +448,12 @@ async def edit_message(
     photo=None,
     _attempt=1,
 ):
-    text = style_inline_text(text, has_buttons=buttons is not None)
+    if _attempt == 1:
+        text = style_inline_text(text, has_buttons=buttons is not None)
+    if extras := _extra_parts.pop(_message_key(message), None):
+        await delete_message(*extras)
+    if photo and not message.media and _telegram_length(text) > _CAPTION_LIMIT:
+        photo = None
     original_media = photo
     try:
         photo, media_type = _resolve_gallery_media(photo)
@@ -396,11 +505,9 @@ async def edit_message(
             return await message.edit_caption(caption=text, reply_markup=buttons)
         if photo:
             try:
-                new_message = await send_message(
-                    message.chat.id, text, buttons, block, original_media
+                return await _replace_message(
+                    message, text, buttons, block, original_media
                 )
-                await delete_message(message)
-                return new_message
             except Exception:
                 LOGGER.error("Failed to replace text message with photo", exc_info=True)
         return await message.edit(
@@ -424,36 +531,17 @@ async def edit_message(
             parse_mode=ParseMode.DISABLED,
         )
     except MediaCaptionTooLong:
-        short_text = _shorten_caption(text)
-        if message.media:
-            if photo:
-                try:
-                    input_media = _gallery_input_media(
-                        photo,
-                        short_text,
-                        media_type,
-                        parse_mode=ParseMode.DISABLED,
-                    )
-                    return await message.edit_media(
-                        input_media,
-                        reply_markup=buttons,
-                    )
-                except Exception as err:
-                    LOGGER.debug(
-                        "Unable to replace oversized gallery media: %s",
-                        str(err) or repr(err),
-                    )
-            return await message.edit_caption(
-                caption=short_text,
-                reply_markup=buttons,
-                parse_mode=ParseMode.DISABLED,
-            )
-        return await message.edit(
-            text=short_text,
-            disable_web_page_preview=True,
-            reply_markup=buttons,
-            parse_mode=ParseMode.DISABLED,
+        return await _replace_message(message, text, buttons, block)
+    except MessageTooLong as error:
+        parts = list(islice(split_html(text), _MAX_TEXT_PARTS + 1))
+        if len(parts) < 2:
+            return str(error)
+        edited = await edit_message(
+            message, parts[0], buttons, block, _attempt=_attempt + 1
         )
+        if not isinstance(edited, str):
+            await _send_rest(message, parts, text, block)
+        return edited
     except ReplyMarkupInvalid as rmi:
         LOGGER.warning(str(rmi))
         if _attempt >= _MAX_TELEGRAM_ATTEMPTS:
@@ -558,6 +646,13 @@ async def send_rss(text, chat_id, thread_id, _attempt=1):
             thread_id,
             _attempt=_attempt + 1,
         )
+    except MessageTooLong as error:
+        if _attempt >= _MAX_TELEGRAM_ATTEMPTS:
+            return str(error)
+        sent = None
+        for part in split_html(text):
+            sent = await send_rss(part, chat_id, thread_id, _attempt=_attempt + 1)
+        return sent
     except ConnectionError:
         return
     except Exception as e:
@@ -566,7 +661,10 @@ async def send_rss(text, chat_id, thread_id, _attempt=1):
 
 
 async def delete_message(*args):
-    tasks = [msg.delete() for msg in args if isinstance(msg, Message)]
+    extras = [
+        extra for msg in args for extra in _extra_parts.pop(_message_key(msg), ())
+    ]
+    tasks = [msg.delete() for msg in (*args, *extras) if isinstance(msg, Message)]
     if not tasks:
         return
     results = await gather(*tasks, return_exceptions=True)
@@ -602,7 +700,32 @@ async def delete_status():
                 LOGGER.error(str(e))
 
 
-async def get_tg_link_message(link):
+async def _may_read_owner_chat(user_id, chat):
+    """Whether this user may get messages that only the owner's account can see."""
+    if is_sudo_user(user_id):
+        return True
+    if chat.type in (ChatType.PRIVATE, ChatType.BOT):
+        return False
+    # Channels publish content, and Telegram hides their members from non-admins.
+    if chat.type == ChatType.CHANNEL or getattr(chat, "username", None):
+        return True
+    try:
+        member = await TgClient.user.get_chat_member(chat.id, user_id)
+    except Exception:
+        return False
+    if member.status == ChatMemberStatus.RESTRICTED:
+        return bool(member.is_member)
+    return member.status not in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
+
+
+_NOT_YOUR_CHAT = (
+    "This is a private chat of the bot owner's account. "
+    "Only sudo users or members of that group can use it."
+)
+
+
+async def get_tg_link_message(link, user_id=0):
+    """Fetch a linked message for ``user_id``, who is unprivileged by default."""
     message = None
     links = []
     if link.startswith(
@@ -626,6 +749,8 @@ async def get_tg_link_message(link):
         if not TgClient.user:
             raise TgLinkException("USER_SESSION_STRING required for this private link!")
 
+    if msg is None:
+        raise TgLinkException("That is not a telegram message link!")
     chat = msg[2]
     msg_id = msg[3]
     if "-" in msg_id:
@@ -654,7 +779,9 @@ async def get_tg_link_message(link):
     if not private:
         try:
             message = await TgClient.bot.get_messages(chat_id=chat, message_ids=msg_id)
-            if message.empty:
+            # Username links to a person resolve to the bot's own PMs, which hold
+            # other users' files.
+            if message.empty or message.chat.type in (ChatType.PRIVATE, ChatType.BOT):
                 private = True
         except Exception as e:
             private = True
@@ -672,8 +799,15 @@ async def get_tg_link_message(link):
             raise TgLinkException(
                 f"You don't have access to this chat!. ERROR: {e}"
             ) from e
-        if not user_message.empty:
-            return (links, "user") if links else (user_message, "user")
+        # Same trap for the owner's account: only the dialog named in the link.
+        if user_message.empty or (
+            user_message.chat.type in (ChatType.PRIVATE, ChatType.BOT)
+            and user_message.chat.id != chat
+        ):
+            raise TgLinkException("You don't have access to this chat!")
+        if not await _may_read_owner_chat(user_id, user_message.chat):
+            raise TgLinkException(_NOT_YOUR_CHAT)
+        return (links, "user") if links else (user_message, "user")
     else:
         raise TgLinkException("Private: Please report!")
 
@@ -681,7 +815,7 @@ async def get_tg_link_message(link):
 _TG_HOSTS = r"t\.me|telegram\.me|telegram\.dog|telegram\.space"
 _TG_PUBLIC = re_compile(
     rf"^https://(?:{_TG_HOSTS})/(?:c/(\d+)|(?!c/)([^/?#]+))"
-    r"(?:/(\d+))?/(\d+)(?:-(\d+))?/?$"
+    r"(?:/(\d+))?/(\d+)(?:-(\d+))?/?(?:\?(?!(?:\S*&)?comment=)\S*)?$"
 )
 _TG_PRIVATE = re_compile(
     r"^tg://openmessage\?user_id=(\d+)&message_id=(\d+)(?:-(\d+))?$"
@@ -734,32 +868,62 @@ class TgLink:
 class TgSource:
     CHUNK = 200
 
-    @classmethod
-    async def _probe(cls, chat, msg_id, extra=None):
-        seats = [("bot", TgClient.bot), ("user", TgClient.user)]
-        if extra is not None:
-            seats.append(("usess", extra))
-        for name, client in seats:
-            if client is None:
-                continue
-            try:
-                found = await client.get_messages(chat_id=chat, message_ids=msg_id)
-            except Exception as err:
-                if name == seats[-1][0]:
-                    raise TgLinkException(
-                        f"You don't have access to this chat!. ERROR: {err}"
-                    ) from None
-                continue
-            if found is not None and not found.empty:
-                return name, client
-        raise TgLinkException("You don't have access to this chat!")
+    @staticmethod
+    def parse(link, limit=0):
+        parsed = TgLink.parse(link)
+        if parsed is None:
+            raise TgLinkException("That is not a telegram message link!")
+        if limit and parsed.count > limit:
+            raise TgLinkException(
+                f"That range is {parsed.count} messages, the limit is {limit}."
+            )
+        return parsed
 
     @classmethod
-    async def _fetch(cls, client, chat, ids):
-        out = []
-        async for batch in cls.stream(client, chat, ids):
-            out.extend(batch)
-        return out
+    async def _can_read(cls, client, source, user_id=0):
+        # Any message of the range proves access; the first may be deleted.
+        ids = source.ids()
+        half = cls.CHUNK // 2
+        ids = sorted({*ids[:half], *ids[-half:]})
+        async for batch in cls.stream(client, source.chat, ids):
+            # In a one-to-one chat Telegram looks ids up in the whole account
+            # and ignores the peer, so a username link must be a real chat.
+            for m in batch:
+                if source.private or m.chat.type not in (
+                    ChatType.PRIVATE,
+                    ChatType.BOT,
+                ):
+                    if client is TgClient.user and not await _may_read_owner_chat(
+                        user_id, m.chat
+                    ):
+                        raise TgLinkException(_NOT_YOUR_CHAT)
+                    return True
+        return False
+
+    @classmethod
+    async def open(cls, source, *clients, user_id=0):
+        """Return the first client that can read the range for ``user_id``."""
+        reason = ""
+        for client in clients:
+            # tg://openmessage points into a user account's own dialogs. The
+            # bot's dialogs hold other users' files and are never a source.
+            if client is None or source.private and client is TgClient.bot:
+                continue
+            try:
+                try:
+                    found = await cls._can_read(client, source, user_id)
+                except (PeerIdInvalid, ChannelInvalid):
+                    if client is TgClient.bot or not isinstance(source.chat, int):
+                        raise
+                    # A string session starts without any cached private chats.
+                    await TgClient.get_user_chat(source.chat, client)
+                    found = await cls._can_read(client, source, user_id)
+            except Exception as err:
+                reason = f" ERROR: {err}"
+                continue
+            if found:
+                return client
+        raise TgLinkException(f"You don't have access to this chat!{reason}")
 
     @classmethod
     async def stream(cls, client, chat, ids, chunk=0):
@@ -771,88 +935,75 @@ class TgSource:
             )
             if not isinstance(found, list):
                 found = [found]
-            alive = [m for m in found if m is not None and not m.empty]
+            alive = [
+                m
+                for m in found
+                if m is not None
+                and not m.empty
+                # Positive ids are one-to-one chats, see _can_read.
+                and (not isinstance(chat, int) or chat < 0 or m.chat.id == chat)
+            ]
             alive.sort(key=lambda m: m.id)
             yield alive
 
-    @classmethod
-    async def open(cls, link, limit=0, extra=None):
-        parsed = TgLink.parse(link)
-        if parsed is None:
-            raise TgLinkException("That is not a telegram message link!")
-        if parsed.private and TgClient.user is None:
-            raise TgLinkException("USER_SESSION_STRING required for this private link!")
-        if limit and parsed.count > limit:
-            raise TgLinkException(
-                f"That range is {parsed.count} messages, the limit is {limit}."
-            )
-        session, client = await cls._probe(parsed.chat, parsed.start_id, extra)
-        return parsed, session, client
 
-    @classmethod
-    async def resolve(cls, link, limit=0, cap=0, extra=None):
-        parsed = TgLink.parse(link)
-        if parsed is None:
-            raise TgLinkException("That is not a telegram message link!")
-        if parsed.private and TgClient.user is None:
-            raise TgLinkException("USER_SESSION_STRING required for this private link!")
-        asked = parsed.count
-        if limit and asked > limit:
-            raise TgLinkException(
-                f"That range is {asked} messages, the limit is {limit}."
-            )
-        wanted = parsed.ids(cap)
-        session, client = await cls._probe(parsed.chat, parsed.start_id, extra)
-        found = await cls._fetch(client, parsed.chat, wanted)
-        return found, asked, session, parsed
+# Per-chat order for status messages, so Telegram calls run outside task_dict_lock.
+_status_locks = defaultdict(Lock)
 
 
 async def update_status_message(sid, force=False):
     if intervals["stopAll"]:
         return
-    async with task_dict_lock:
-        if not status_dict.get(sid):
-            if obj := intervals["status"].get(sid):
-                obj.cancel()
-                del intervals["status"][sid]
-            return
-        if time() < status_dict[sid].get("flood_until", 0):
-            return
-        # Keep a small per-message guard for Telegram, but do not silently
-        # override a configured interval below three seconds.
-        min_interval = max(1, min(int(Config.STATUS_UPDATE_INTERVAL), 3))
-        if not force and time() - status_dict[sid]["time"] < min_interval:
-            return
-        status_dict[sid]["time"] = time()
-        is_user = status_dict[sid]["is_user"]
-        if status_dict[sid].get("view", "tasks") == "filetolink":
-            from bot.modules.filetolink import build_filetolink_status
-
-            text, buttons = build_filetolink_status(
-                sid,
-                page_no=status_dict[sid].get("filetolink_page", 1),
-            )
-        elif not is_user and not task_dict:
-            text, buttons = get_idle_status_message(sid)
-        else:
-            page_no = status_dict[sid]["page_no"]
-            status = status_dict[sid]["status"]
-            page_step = status_dict[sid]["page_step"]
-            text, buttons = await get_readable_message(
-                sid, is_user, page_no, status, page_step
-            )
-        if text is None:
-            if is_user:
-                del status_dict[sid]
+    async with _status_locks[sid]:
+        async with task_dict_lock:
+            entry = status_dict.get(sid)
+            if not entry:
                 if obj := intervals["status"].get(sid):
                     obj.cancel()
                     del intervals["status"][sid]
                 return
-            text, buttons = get_idle_status_message(sid)
-        if text != status_dict[sid]["message"].text:
-            message = await edit_message(
-                status_dict[sid]["message"], text, buttons, block=False, photo="IMAGES"
-            )
+            if time() < entry.get("flood_until", 0):
+                return
+            # Keep a small per-message guard for Telegram, but do not silently
+            # override a configured interval below three seconds.
+            min_interval = max(1, min(int(Config.STATUS_UPDATE_INTERVAL), 3))
+            if not force and time() - entry["time"] < min_interval:
+                return
+            entry["time"] = time()
+            is_user = entry["is_user"]
+            if entry.get("view", "tasks") == "filetolink":
+                from bot.modules.filetolink import build_filetolink_status
+
+                text, buttons = build_filetolink_status(
+                    sid,
+                    page_no=entry.get("filetolink_page", 1),
+                )
+            elif not is_user and not task_dict:
+                text, buttons = get_idle_status_message(sid)
+            else:
+                text, buttons = await get_readable_message(
+                    sid,
+                    is_user,
+                    entry["page_no"],
+                    entry["status"],
+                    entry["page_step"],
+                )
+            if text is None:
+                if is_user:
+                    del status_dict[sid]
+                    if obj := intervals["status"].get(sid):
+                        obj.cancel()
+                        del intervals["status"][sid]
+                    return
+                text, buttons = get_idle_status_message(sid)
+            if text == entry["message"].text:
+                return
+        message = await edit_message(
+            entry["message"], text, buttons, block=False, photo="IMAGES"
+        )
+        async with task_dict_lock:
+            if status_dict.get(sid) is not entry:
+                return
             if isinstance(message, str):
                 if "FLOOD_WAIT" in message:
                     wait_match = re_search(r"wait (\d+) seconds", message)
@@ -861,7 +1012,7 @@ async def update_status_message(sid, force=False):
                         if wait_match
                         else Config.STATUS_UPDATE_INTERVAL
                     )
-                    status_dict[sid]["flood_until"] = time() + wait_seconds
+                    entry["flood_until"] = time() + wait_seconds
                     LOGGER.warning(
                         "Status updates for %s paused for %ss due to Telegram FloodWait.",
                         sid,
@@ -884,11 +1035,11 @@ async def update_status_message(sid, force=False):
             if (
                 message is not None
                 and getattr(message, "id", None) is not None
-                and message.id != status_dict[sid]["message"].id
+                and message.id != entry["message"].id
             ):
-                status_dict[sid]["message"] = message
-            status_dict[sid]["message"].text = text
-            status_dict[sid]["time"] = time()
+                entry["message"] = message
+            entry["message"].text = text
+            entry["time"] = time()
 
 
 async def send_status_message(msg, user_id=0):
@@ -896,67 +1047,55 @@ async def send_status_message(msg, user_id=0):
         return
     sid = user_id or msg.chat.id
     is_user = bool(user_id)
-    async with task_dict_lock:
-        if sid in status_dict:
-            page_no = status_dict[sid]["page_no"]
-            status = status_dict[sid]["status"]
-            page_step = status_dict[sid]["page_step"]
+    async with _status_locks[sid]:
+        async with task_dict_lock:
+            entry = status_dict.get(sid)
             if not is_user and not task_dict:
                 text, buttons = get_idle_status_message(sid)
-            else:
+            elif entry:
                 text, buttons = await get_readable_message(
-                    sid, is_user, page_no, status, page_step
+                    sid,
+                    is_user,
+                    entry["page_no"],
+                    entry["status"],
+                    entry["page_step"],
                 )
-            if text is None:
-                if is_user:
-                    del status_dict[sid]
-                    if obj := intervals["status"].get(sid):
-                        obj.cancel()
-                        del intervals["status"][sid]
-                    return
-                text, buttons = get_idle_status_message(sid)
-            old_message = status_dict[sid]["message"]
-            message = await send_message(msg, text, buttons, block=False, photo="IMAGES")
-            if isinstance(message, str):
-                LOGGER.error(
-                    f"Status with id: {sid} haven't been sent. Error: {message}"
-                )
-                return
-            await delete_message(old_message)
-            message.text = text
-            status_dict[sid].update(
-                {"message": message, "time": time(), "view": "tasks"}
-            )
-        else:
-            if not is_user and not task_dict:
-                text, buttons = get_idle_status_message(sid)
             else:
                 text, buttons = await get_readable_message(sid, is_user)
             if text is None:
                 if is_user:
+                    if entry:
+                        del status_dict[sid]
+                        if obj := intervals["status"].get(sid):
+                            obj.cancel()
+                            del intervals["status"][sid]
                     return
                 text, buttons = get_idle_status_message(sid)
-            message = await send_message(msg, text, buttons, block=False, photo="IMAGES")
-            if isinstance(message, str):
-                LOGGER.error(
-                    f"Status with id: {sid} haven't been sent. Error: {message}"
+        message = await send_message(msg, text, buttons, block=False, photo="IMAGES")
+        if isinstance(message, str):
+            LOGGER.error(f"Status with id: {sid} haven't been sent. Error: {message}")
+            return
+        if entry:
+            await delete_message(entry["message"])
+        message.text = text
+        async with task_dict_lock:
+            if entry and status_dict.get(sid) is entry:
+                entry.update({"message": message, "time": time(), "view": "tasks"})
+            else:
+                status_dict[sid] = {
+                    "message": message,
+                    "time": time(),
+                    "page_no": 1,
+                    "page_step": 1,
+                    "status": "All",
+                    "is_user": is_user,
+                }
+            if not intervals["status"].get(sid) and not is_user:
+                intervals["status"][sid] = SetInterval(
+                    max(1, int(Config.STATUS_UPDATE_INTERVAL)),
+                    update_status_message,
+                    sid,
                 )
-                return
-            message.text = text
-            status_dict[sid] = {
-                "message": message,
-                "time": time(),
-                "page_no": 1,
-                "page_step": 1,
-                "status": "All",
-                "is_user": is_user,
-            }
-        if not intervals["status"].get(sid) and not is_user:
-            intervals["status"][sid] = SetInterval(
-                max(1, int(Config.STATUS_UPDATE_INTERVAL)),
-                update_status_message,
-                sid,
-            )
 
 
 def get_drive_categories(user_id):

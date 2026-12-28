@@ -1,6 +1,5 @@
 from logging import ERROR, getLogger
 from os import path as ospath
-from pickle import load as pload
 from urllib.parse import parse_qs, urlparse
 
 from googleapiclient.discovery import build
@@ -10,6 +9,8 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential,
 )
+
+from ...ext_utils.google_token import load_google_credentials
 
 LOGGER = getLogger(__name__)
 getLogger("googleapiclient.discovery").setLevel(ERROR)
@@ -69,7 +70,7 @@ class YouTubeHelper:
         if ospath.exists(token_path):
             LOGGER.info(f"Authorize YouTube with {token_path}")
             with open(token_path, "rb") as f:
-                credentials = pload(f)
+                credentials = load_google_credentials(f)
         else:
             LOGGER.error(f"YouTube token file {token_path} not found!")
             raise FileNotFoundError(f"YouTube token file {token_path} not found!")

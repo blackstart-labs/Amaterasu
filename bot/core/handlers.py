@@ -563,14 +563,14 @@ async def add_handlers():
         MessageHandler(
             gen_pyro_string,
             filters=command(BotCommands.GenPyroSessCommand, case_sensitive=True)
-            & CustomFilters.authorized,
+            & ~CustomFilters.blacklisted,
         )
     )
     TgClient.bot.add_handler(
         MessageHandler(
             token_generator,
             filters=command(BotCommands.TokenGenCommand, case_sensitive=True)
-            & CustomFilters.authorized,
+            & ~CustomFilters.blacklisted,
         )
     )
     TgClient.bot.add_handler(

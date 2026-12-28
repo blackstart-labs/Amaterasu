@@ -14,6 +14,7 @@ _API_BASE = "https://api.alldebrid.com/v4.1"
 _API_BASE_V4 = "https://api.alldebrid.com/v4"
 _AGENT = "amaterasu"
 _TIMEOUT = 30
+_DELAYED_POLLS = 60
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -80,16 +81,20 @@ def _ensure_api_key():
     raise DirectDownloadLinkException("ERROR: ALLDEBRID_API_KEY is not configured")
 
 
-async def _call_api(method, url, params=None, data=None, files=None):
-    kwargs = {"params": params or {}, "timeout": _TIMEOUT}
+async def _call_api(method, url, data=None, files=None, link=""):
+    # The key goes in a header: network errors quote the URL to the user.
+    headers = {
+        "User-Agent": _USER_AGENT,
+        "Authorization": f"Bearer {_ensure_api_key()}",
+    }
+    kwargs = {"params": {"agent": _AGENT}, "timeout": _TIMEOUT}
     if data is not None:
         kwargs["data"] = data
     if files is not None:
         kwargs["files"] = files
-    async with AsyncSession(headers={"User-Agent": _USER_AGENT}) as client:
+    async with AsyncSession(headers=headers) as client:
         try:
             response = await client.request(method, url, **kwargs)
-            response.raise_for_status()
         except Exception as e:
             raise DirectDownloadLinkException(
                 f"ERROR: AllDebrid network error: {e}"
@@ -98,7 +103,7 @@ async def _call_api(method, url, params=None, data=None, files=None):
             payload = response.json()
         except Exception as e:
             raise DirectDownloadLinkException(
-                f"ERROR: AllDebrid returned malformed JSON: {e}"
+                f"ERROR: AllDebrid network error: HTTP {response.status_code}"
             ) from e
 
     if not isinstance(payload, dict):
@@ -109,7 +114,7 @@ async def _call_api(method, url, params=None, data=None, files=None):
     if payload.get("status") != "success":
         error = payload.get("error") or {}
         raise DirectDownloadLinkException(
-            f"ERROR: {_api_error_message(error, params.get('link', '') if params else '')}"
+            f"ERROR: {_api_error_message(error, link)}"
         )
 
     inner = payload.get("data")
@@ -120,56 +125,41 @@ async def _call_api(method, url, params=None, data=None, files=None):
     return inner
 
 
-async def _post_form(url, fields):
-    api_key = _ensure_api_key()
-    return await _call_api(
-        "POST", url, params={"agent": _AGENT, "apikey": api_key}, data=fields
-    )
+async def _post_form(url, fields, link=""):
+    return await _call_api("POST", url, data=fields, link=link)
 
 
-def _basename_from_url(link):
-    name = urlparse(link).path.rstrip("/").rsplit("/", 1)[-1]
-    return name or "file"
+async def _finish_unlock(data):
+    """Turn a stream choice or a delayed id into data with a download link."""
+    streams = data.get("streams") or []
+    if not data.get("link") and streams and data.get("id"):
+        best = max(streams, key=lambda s: int(s.get("filesize") or 0))
+        chosen = await _post_form(
+            f"{_API_BASE_V4}/link/streaming",
+            [("id", str(data["id"])), ("stream", str(best["id"]))],
+        )
+        data = {**data, **chosen}
+    if data.get("link") or not data.get("delayed"):
+        return data
+    for _ in range(_DELAYED_POLLS):
+        delayed = await _post_form(
+            f"{_API_BASE_V4}/link/delayed", [("id", str(data["delayed"]))]
+        )
+        status = int(delayed.get("status") or 0)
+        if status == 2:
+            return {**data, "link": delayed.get("link")}
+        if status == 3:
+            break
+        await sleep(_MAGNET_POLL_INTERVAL_S)
+    raise DirectDownloadLinkException("ERROR: AllDebrid could not generate the link")
 
 
 async def alldebrid_resolve(link):
-    """Unlock a filehost link. Returns a direct URL or a multi-file dict."""
-    api_key = _ensure_api_key()
-    data = await _call_api(
-        "GET",
-        f"{_API_BASE_V4}/link/unlock",
-        params={"agent": _AGENT, "apikey": api_key, "link": link},
-    )
-
-    direct = data.get("link")
-    filename = data.get("filename") or _basename_from_url(link)
-    filesize = int(data.get("filesize") or 0)
-    streams = data.get("streams") or []
-
+    """Unlock a filehost link and return its direct URL."""
+    direct = (await _unlock_alldebrid_link(link)).get("link")
     if isinstance(direct, str) and direct:
-        LOGGER.info(f"AllDebrid unlocked {link[:80]} -> {direct[:80]}...")
+        LOGGER.info(f"AllDebrid unlocked {link[:80]}")
         return direct
-
-    if isinstance(streams, list) and streams:
-        contents = []
-        for entry in streams:
-            if stream_url := entry.get("link") or entry.get("url"):
-                contents.append(
-                    {
-                        "filename": entry.get("filename") or filename,
-                        "path": "",
-                        "url": stream_url,
-                        "size": int(entry.get("filesize") or 0),
-                        "headers": {},
-                    }
-                )
-        if contents:
-            return {
-                "contents": contents,
-                "title": filename,
-                "total_size": filesize or sum(c["size"] for c in contents),
-            }
-
     raise DirectDownloadLinkException(
         f"ERROR: AllDebrid did not return a usable download link for {link}"
     )
@@ -266,11 +256,9 @@ async def upload_magnet(magnet):
 
 async def upload_torrent(torrent_bytes, filename):
     LOGGER.info(f"Uploading torrent file to AllDebrid: {filename}")
-    api_key = _ensure_api_key()
     data = await _call_api(
         "POST",
         f"{_API_BASE_V4}/magnet/upload/file",
-        params={"agent": _AGENT, "apikey": api_key},
         files={"files[]": (filename, torrent_bytes, "application/x-bittorrent")},
     )
     items = data.get("files") or []
@@ -303,7 +291,7 @@ async def get_magnet_status(magnet_id):
 async def delete_magnet(magnet_id):
     """Best-effort removal of a magnet from the AllDebrid history."""
     try:
-        await _post_form(f"{_API_BASE_V4}/magnet/delete", [("ids[]", str(magnet_id))])
+        await _post_form(f"{_API_BASE_V4}/magnet/delete", [("id", str(magnet_id))])
         LOGGER.info(f"Deleted AllDebrid magnet {magnet_id}")
         return True
     except DirectDownloadLinkException as e:
@@ -327,12 +315,8 @@ async def get_magnet_files(magnet_id):
 
 
 async def _unlock_alldebrid_link(link):
-    api_key = _ensure_api_key()
-    return await _call_api(
-        "POST",
-        f"{_API_BASE_V4}/link/unlock",
-        params={"agent": _AGENT, "apikey": api_key},
-        data=[("link", link)],
+    return await _finish_unlock(
+        await _post_form(f"{_API_BASE_V4}/link/unlock", [("link", link)], link=link)
     )
 
 
@@ -345,13 +329,17 @@ async def _resolve_unlocked_files(raw_files, progress_callback=None):
         async with semaphore:
             if not file_entry.get("link"):
                 return
-            try:
-                unlocked = await _unlock_alldebrid_link(file_entry["link"])
-            except DirectDownloadLinkException as e:
-                LOGGER.warning(
-                    f"AllDebrid unlock failed for {file_entry.get('filename', '?')}: {e}"
-                )
-                return
+            for attempt in range(3):
+                try:
+                    unlocked = await _unlock_alldebrid_link(file_entry["link"])
+                    break
+                except DirectDownloadLinkException as e:
+                    LOGGER.warning(
+                        f"AllDebrid unlock failed for {file_entry.get('filename', '?')}: {e}"
+                    )
+                    if attempt == 2:
+                        return
+                    await sleep(_MAGNET_POLL_INTERVAL_S)
             if not (direct := unlocked.get("link") or ""):
                 return
             resolved[index] = {
@@ -393,6 +381,7 @@ async def _wait_and_resolve(
     try:
         no_seed_since = 0
         last_downloaded = 0
+        failed_polls = 0
         loop = get_event_loop()
         start_time = loop.time()
 
@@ -402,7 +391,17 @@ async def _wait_and_resolve(
                     "ERROR: AllDebrid magnet cancelled by user"
                 )
 
-            status = await get_magnet_status(magnet_id)
+            try:
+                status = await get_magnet_status(magnet_id)
+                failed_polls = 0
+            except DirectDownloadLinkException as e:
+                # One failed request must not discard a long cloud download.
+                failed_polls += 1
+                if "network error" not in str(e) or failed_polls >= 5:
+                    raise
+                LOGGER.warning(e)
+                await sleep(poll_interval)
+                continue
             status_code = int(status.get("statusCode", 0) or 0)
             seeders = int(status.get("seeders", 0) or 0)
 
@@ -436,11 +435,13 @@ async def _wait_and_resolve(
                     )
             else:
                 no_seed_since = 0
+            if downloaded > last_downloaded:
+                start_time = now
             last_downloaded = downloaded
 
             if now - start_time >= max_duration:
                 raise DirectDownloadLinkException(
-                    f"ERROR: AllDebrid magnet exceeded {int(max_duration)}s"
+                    f"ERROR: AllDebrid magnet made no progress for {int(max_duration)}s"
                 )
 
             await sleep(poll_interval)
@@ -459,6 +460,8 @@ async def _wait_and_resolve(
                 "ERROR: AllDebrid could not unlock any of the magnet files"
             )
 
+        if not name or name == "noname":
+            name = status.get("filename") or "torrent"
         return {
             "magnet_id": magnet_id,
             "title": name,
@@ -474,7 +477,6 @@ async def _wait_and_resolve(
 
 async def alldebrid_resolve_magnet(magnet, **kwargs):
     """Resolve a magnet URI into the multi-file dict add_direct_download eats."""
-    _ensure_api_key()
     if not magnet:
         raise DirectDownloadLinkException("ERROR: empty magnet URI")
 
@@ -485,7 +487,7 @@ async def alldebrid_resolve_magnet(magnet, **kwargs):
 
     return await _wait_and_resolve(
         magnet_id,
-        entry.get("name") or _basename_from_url(magnet) or "torrent",
+        entry.get("name"),
         entry.get("size"),
         **kwargs,
     )
@@ -493,7 +495,6 @@ async def alldebrid_resolve_magnet(magnet, **kwargs):
 
 async def alldebrid_resolve_torrent(torrent_bytes, filename, **kwargs):
     """Same flow as alldebrid_resolve_magnet but for .torrent bytes."""
-    _ensure_api_key()
     entry = await upload_torrent(torrent_bytes, filename)
     magnet_id = int(entry.get("id") or 0)
     if not magnet_id:
@@ -503,7 +504,7 @@ async def alldebrid_resolve_torrent(torrent_bytes, filename, **kwargs):
 
     return await _wait_and_resolve(
         magnet_id,
-        entry.get("name") or filename or "torrent",
+        entry.get("name") or filename,
         entry.get("size"),
         **kwargs,
     )

@@ -1,5 +1,6 @@
 from asyncio import sleep
 from functools import partial
+from html import escape
 from os import path as ospath
 from time import time
 
@@ -22,6 +23,7 @@ from ..helper.ext_utils.bot_utils import new_task
 from ..helper.telegram_helper.button_build import ButtonMaker
 from ..helper.telegram_helper.filters import CustomFilters
 from ..helper.telegram_helper.message_utils import (
+    answer_alert,
     delete_message,
     edit_message,
     send_message,
@@ -37,7 +39,7 @@ OWNER_ONLY = {
     "off",
     "rm",
     "rmask",
-    "get",
+    "reload",
     "update",
     "rescan",
     "deps_ok",
@@ -45,7 +47,7 @@ OWNER_ONLY = {
     "cfge",
     "cfgr",
 }
-SUDO_ALLOWED = {"install", "upload", "github", "pick", "dup"}
+SUDO_ALLOWED = {"install", "upload", "github", "pick", "dup", "get"}
 MUTATING = OWNER_ONLY | SUDO_ALLOWED
 
 
@@ -81,8 +83,16 @@ def _wz(title, rows, note=""):
     return "\n".join(lines)
 
 
-def _newer(rec):
+def _index_item(rec):
+    """The marketplace entry to update from, unless it came from another repo."""
     entry = get_installer().index_entry(rec.name)
+    if entry and (rec.source != "github" or rec.url == entry.get("repo")):
+        return entry
+    return None
+
+
+def _newer(rec):
+    entry = _index_item(rec)
     if not entry:
         return ""
     remote = str(entry.get("version") or "").strip()
@@ -180,7 +190,7 @@ async def build_menu(user_id, view="main", arg=""):
             )
 
         rows = [(rec.name, _state_of(rec)) for rec in records]
-        rows += [(name, manager.errors.get(name, "Not Loaded")[:48]) for name in idle]
+        rows += [(name, escape(manager.errors.get(name, "Not Loaded"))) for name in idle]
         return (
             _wz("Installed Plugins", rows, "Pick one to manage it."),
             buttons.build_menu(2, lb_cols=1),
@@ -200,13 +210,13 @@ async def build_menu(user_id, view="main", arg=""):
                 buttons.data_button(
                     "Enable", f"plugins {user_id} on {arg}", style=ButtonStyle.SUCCESS
                 )
-            if newer:
-                buttons.data_button(
-                    f"Update to {newer}",
-                    f"plugins {user_id} update {arg}",
-                    position="header",
-                    style=ButtonStyle.PRIMARY,
-                )
+            buttons.data_button(
+                f"Update to {newer}" if newer else "Update",
+                f"plugins {user_id} update {arg}",
+                position="header",
+                style=ButtonStyle.PRIMARY if newer else None,
+            )
+            buttons.data_button("Reload", f"plugins {user_id} reload {arg}")
             if rec.manifest.config_schema:
                 buttons.data_button("Settings", f"plugins {user_id} cfg {arg}")
             buttons.data_button(
@@ -220,12 +230,12 @@ async def build_menu(user_id, view="main", arg=""):
             style=ButtonStyle.DANGER,
         )
         man = rec.manifest
-        version = f"<code>{man.version}</code>"
+        version = f"<code>{escape(man.version)}</code>"
         if newer:
-            version += f" → <code>{newer}</code> available"
+            version += f" → <code>{escape(newer)}</code> available"
         rows = [("Version", version), ("State", _state_of(rec))]
         if man.author:
-            rows.append(("Author", man.author))
+            rows.append(("Author", escape(man.author)))
         rows.append(("Source", rec.source))
         if rec.commands:
             rows.append(
@@ -236,11 +246,14 @@ async def build_menu(user_id, view="main", arg=""):
             )
         if man.callbacks:
             rows.append(("Callbacks", str(len(man.callbacks))))
+        usage = [cmd.usage for cmd in man.commands if cmd.usage]
+        if usage:
+            rows.append(("Usage", escape("; ".join(usage))))
         if man.tags:
-            rows.append(("Tags", ", ".join(man.tags)))
+            rows.append(("Tags", escape(", ".join(man.tags))))
         if man.python_dependencies:
-            rows.append(("Requires", ", ".join(man.python_dependencies)))
-        rows.append(("About", f"<i>{man.description or 'No description'}</i>"))
+            rows.append(("Requires", escape(", ".join(man.python_dependencies))))
+        rows.append(("About", f"<i>{escape(man.description or 'No description')}</i>"))
         note = ""
         if not owner:
             note = (
@@ -272,9 +285,12 @@ async def build_menu(user_id, view="main", arg=""):
                 ("Problem", "its manifest cannot be read, check the log"),
             ]
             return _wz(arg, rows), buttons.build_menu(2)
-        rows = [("Version", f"<code>{man.version}</code>"), ("State", "Not Loaded")]
+        rows = [
+            ("Version", f"<code>{escape(man.version)}</code>"),
+            ("State", "Not Loaded"),
+        ]
         if man.author:
-            rows.append(("Author", man.author))
+            rows.append(("Author", escape(man.author)))
         if man.command_names():
             rows.append(
                 (
@@ -283,10 +299,10 @@ async def build_menu(user_id, view="main", arg=""):
                 )
             )
         if man.python_dependencies:
-            rows.append(("Requires", ", ".join(man.python_dependencies)))
+            rows.append(("Requires", escape(", ".join(man.python_dependencies))))
         if arg in manager.errors:
-            rows.append(("Error", f"<i>{manager.errors[arg]}</i>"))
-        rows.append(("About", f"<i>{man.description or 'No description'}</i>"))
+            rows.append(("Error", f"<i>{escape(manager.errors[arg])}</i>"))
+        rows.append(("About", f"<i>{escape(man.description or 'No description')}</i>"))
         return (
             _wz(
                 man.name,
@@ -337,8 +353,13 @@ async def build_menu(user_id, view="main", arg=""):
         if extra:
             rows.append(("Sources", f"official + {extra} custom"))
         rows.append(("Official", f"<code>{official_index_url()}</code>"))
-        for url, why in getattr(installer, "problems", [])[:3]:
-            rows.append((url.rsplit("/", 3)[-1] or "index", f"<i>{why}</i>"))
+        for url, why in getattr(installer, "problems", []):
+            rows.append(
+                (
+                    escape(url.rsplit("/", 3)[-1] or "index"),
+                    f"<i>{escape(str(why))}</i>",
+                )
+            )
         note = ""
         if not total:
             note = (
@@ -350,11 +371,13 @@ async def build_menu(user_id, view="main", arg=""):
         )
 
     if view == "show":
+        await installer.fetch_index()
         item = installer.index_entry(arg)
         if item is None:
+            buttons.data_button("Back", f"plugins {user_id} mkt 0")
             return "<i>That entry is gone from the index.</i>", buttons.build_menu(1)
         installed = manager.get(arg)
-        if sudo:
+        if owner or (sudo and not installed):
             buttons.data_button(
                 "Reinstall" if installed else "Install",
                 f"plugins {user_id} get {arg}",
@@ -367,15 +390,16 @@ async def build_menu(user_id, view="main", arg=""):
             position="footer",
             style=ButtonStyle.DANGER,
         )
-        rows = [("Version", f"<code>{item.get('version', '?')}</code>")]
+        rows = [("Version", f"<code>{escape(str(item.get('version', '?')))}</code>")]
         if item.get("author"):
-            rows.append(("Author", item["author"]))
-        if item.get("tags"):
-            rows.append(("Tags", ", ".join(item["tags"])))
+            rows.append(("Author", escape(str(item["author"]))))
+        if isinstance(item.get("tags"), list):
+            rows.append(("Tags", escape(", ".join(str(t) for t in item["tags"]))))
         if installed:
-            rows.append(("Installed", f"<code>{installed.version}</code>"))
-        rows.append(("About", f"<i>{item.get('description') or 'No description'}</i>"))
-        return _wz(item.get("name") or arg, rows), buttons.build_menu(2)
+            rows.append(("Installed", f"<code>{escape(installed.version)}</code>"))
+        about = escape(str(item.get("description") or "No description"))
+        rows.append(("About", f"<i>{about}</i>"))
+        return _wz(escape(str(item.get("name") or arg)), rows), buttons.build_menu(2)
 
     if view == "install":
         buttons.data_button("Upload a .zip", f"plugins {user_id} upload")
@@ -430,7 +454,7 @@ async def build_menu(user_id, view="main", arg=""):
             position="footer",
             style=ButtonStyle.DANGER,
         )
-        head = [("Source", f"<code>{state.get('label') or state.get('url')}</code>")]
+        head = [("Source", f"<code>{escape(state.get('label') or state.get('url'))}</code>")]
         return (
             _wz("Plugins Found", head + rows, "Pick one to install."),
             buttons.build_menu(2),
@@ -451,7 +475,7 @@ async def build_menu(user_id, view="main", arg=""):
         man = state["manifest"]
         rows = [
             ("Plugin", f"{man.name} <code>{man.version}</code>"),
-            ("Missing", ", ".join(f"<code>{d}</code>" for d in state["missing"])),
+            ("Missing", ", ".join(f"<code>{escape(d)}</code>" for d in state["missing"])),
         ]
         return (
             _wz(
@@ -475,7 +499,7 @@ async def build_menu(user_id, view="main", arg=""):
             shown = "not set" if value in (None, "") else value
             label = _var(key)
             mark = "" if key in stored else " (default)"
-            rows.append((label, f"<code>{shown}</code>{mark}"))
+            rows.append((label, f"<code>{escape(str(shown))}</code>{mark}"))
             if owner:
                 kind = str((spec or {}).get("type") or "string").lower()
                 if kind in ("bool", "boolean"):
@@ -511,20 +535,26 @@ async def build_menu(user_id, view="main", arg=""):
             ("Plugin", f"<code>{arg}</code>"),
             ("Removes", "its folder and settings"),
         ]
+        note = "This cannot be undone."
+        if installer.shipped(arg):
+            rows[1] = ("Removes", "its settings, and it stays unloaded")
+            note = "It ships with the bot, so its files stay and Enable brings it back."
         return (
-            _wz("Confirm Uninstall", rows, "This cannot be undone."),
+            _wz("Confirm Uninstall", rows, note),
             buttons.build_menu(2),
         )
 
     return "<i>Unknown menu.</i>", buttons.build_menu(1)
 
 
-async def _ask(client, query, prompt, handler):
+async def _ask(client, query, prompt, handler, back="install", arg=""):
     user_id = query.from_user.id
     chat_id = query.message.chat.id
-    waiting[user_id] = True
+    token = waiting[user_id] = object()
     buttons = ButtonMaker()
-    buttons.data_button("Cancel", f"plugins {user_id} stop", style=ButtonStyle.DANGER)
+    buttons.data_button(
+        "Cancel", f"plugins {user_id} stop {back} {arg}", style=ButtonStyle.DANGER
+    )
     await edit_message(query.message, prompt, buttons.build_menu(1))
 
     async def _filter(_, __, event):
@@ -541,15 +571,16 @@ async def _ask(client, query, prompt, handler):
     )
     started = time()
     try:
-        while waiting.get(user_id):
+        while waiting.get(user_id) is token:
             await sleep(0.5)
-            if time() - started > INPUT_TIMEOUT:
-                waiting[user_id] = False
-                text, markup = await build_menu(user_id, "install")
+            if waiting.get(user_id) is token and time() - started > INPUT_TIMEOUT:
+                waiting.pop(user_id)
+                text, markup = await build_menu(user_id, back, arg)
                 await edit_message(query.message, text, markup)
     finally:
         client.remove_handler(*registered)
-        waiting.pop(user_id, None)
+        if waiting.get(user_id) is token:
+            waiting.pop(user_id)
 
 
 def _forget(user_id):
@@ -575,16 +606,36 @@ async def _offer(query, stage, found, source, url, label=""):
     await edit_message(query.message, text, markup)
 
 
+async def _reject(query, err, head="Rejected", view="install", arg=""):
+    user_id = query.from_user.id
+    if view == "install" and len((pending.get(user_id) or {}).get("items") or []) > 1:
+        view = "pick"
+    else:
+        _forget(user_id)
+    text, markup = await build_menu(user_id, view, arg)
+    await edit_message(
+        query.message,
+        f"<b>{head}</b> : <i>{escape(str(err))}</i>\n\n{text}",
+        markup,
+    )
+
+
 async def _stage_done(query, staged, manifest, source, url):
     user_id = query.from_user.id
     installer = get_installer()
     try:
         missing = installer.check(manifest)
+        if not _is_owner(user_id):
+            if installer.manager.dir_of(manifest.name).exists():
+                raise InstallError(
+                    f"{manifest.name} is already here, only the owner can replace it"
+                )
+            if missing:
+                raise InstallError(
+                    f"it needs {', '.join(missing)}, which only the owner can install"
+                )
     except InstallError as err:
-        text, markup = await build_menu(user_id, "install")
-        return await edit_message(
-            query.message, f"<b>Rejected</b> : <i>{err}</i>\n\n{text}", markup
-        )
+        return await _reject(query, err)
     if missing:
         state = dict(pending.get(user_id) or {})
         state.update(
@@ -613,12 +664,10 @@ async def _finish(query, staged, manifest, source, url):
             staged, manifest, source=source, url=url, cleanup=not more
         )
     except InstallError as err:
-        text, markup = await build_menu(user_id, "install")
-        await edit_message(
-            query.message, f"<b>Install failed</b> : <i>{err}</i>\n\n{text}", markup
-        )
-        return
-    head = f"<b>Installed</b> : {manifest.name} <code>{manifest.version}</code>"
+        return await _reject(query, err, "Install failed")
+    head = (
+        f"<b>Installed</b> : {manifest.name} <code>{escape(manifest.version)}</code>"
+    )
     if more:
         text, markup = await build_menu(user_id, "pick")
     else:
@@ -630,37 +679,32 @@ async def _finish(query, staged, manifest, source, url):
 @new_task
 async def _on_upload(client, message, query):
     user_id = query.from_user.id
-    waiting[user_id] = False
+    waiting.pop(user_id, None)
     installer = get_installer()
     doc = message.document
-    await delete_message(message)
     if doc is None:
-        await edit_message(query.message, "<i>That was not a file. Try again.</i>")
-        return
+        await delete_message(message)
+        return await _reject(query, "that was not a file")
     if doc.file_size and doc.file_size > MAX_ARCHIVE:
-        text, markup = await build_menu(user_id, "install")
-        await edit_message(
-            query.message,
-            f"<b>Rejected</b> : <i>that file is {doc.file_size} bytes, the limit is "
-            f"{MAX_ARCHIVE}.</i>\n\n{text}",
-            markup,
+        await delete_message(message)
+        return await _reject(
+            query, f"that file is {doc.file_size} bytes, the limit is {MAX_ARCHIVE}"
         )
-        return
     target = str(installer.staging_dir / f"upload_{user_id}.bin")
     from aiofiles.os import makedirs, remove
 
     await makedirs(ospath.dirname(target), exist_ok=True)
     await edit_message(query.message, "<i>Downloading the archive…</i>")
-    await message.download(file_name=target)
     try:
+        if not await message.download(file_name=target):
+            raise InstallError("Telegram did not deliver the file, send it again")
         stage, found = await installer.stage_archive(target)
-    except InstallError as err:
-        text, markup = await build_menu(user_id, "install")
-        await edit_message(
-            query.message, f"<b>Rejected</b> : <i>{err}</i>\n\n{text}", markup
-        )
-        return
+    except Exception as err:
+        if not isinstance(err, InstallError):
+            LOGGER.error(f"plugin upload failed: {err}", exc_info=True)
+        return await _reject(query, err)
     finally:
+        await delete_message(message)
         try:
             await remove(target)
         except OSError:
@@ -671,26 +715,22 @@ async def _on_upload(client, message, query):
 @new_task
 async def _on_github(client, message, query):
     user_id = query.from_user.id
-    waiting[user_id] = False
+    waiting.pop(user_id, None)
     installer = get_installer()
     spec = (message.text or "").strip()
     await delete_message(message)
-    await edit_message(query.message, f"<i>Fetching {spec}…</i>")
+    await edit_message(query.message, f"<i>Fetching {escape(spec)}…</i>")
     try:
         stage, found = await installer.stage_github(spec)
     except InstallError as err:
-        text, markup = await build_menu(user_id, "install")
-        await edit_message(
-            query.message, f"<b>Rejected</b> : <i>{err}</i>\n\n{text}", markup
-        )
-        return
+        return await _reject(query, err)
     await _offer(query, stage, found, "github", spec, spec)
 
 
 @new_task
 async def _on_config(client, message, query, plugin=None, key=None, spec=None):
     user_id = query.from_user.id
-    waiting[user_id] = False
+    waiting.pop(user_id, None)
     raw = (message.text or "").strip()
     await delete_message(message)
     manager = get_plugin_manager()
@@ -699,12 +739,12 @@ async def _on_config(client, message, query, plugin=None, key=None, spec=None):
     except ValueError as err:
         text, markup = await build_menu(user_id, "cfg", plugin)
         return await edit_message(
-            query.message, f"<b>{key}</b> : <i>{err}</i>\n\n{text}", markup
+            query.message, f"<b>{_var(key)}</b> : <i>{escape(str(err))}</i>\n\n{text}", markup
         )
     ok, err = await manager.set_config(plugin, key, value)
     text, markup = await build_menu(user_id, "cfg", plugin)
     if not ok:
-        text = f"<b>Could not save</b> : <i>{err}</i>\n\n{text}"
+        text = f"<b>Could not save</b> : <i>{escape(err)}</i>\n\n{text}"
     await edit_message(query.message, text, markup)
 
 
@@ -748,10 +788,11 @@ async def edit_plugins_menu(client, query):
         return await delete_message(query.message)
 
     if action == "stop":
-        waiting[user_id] = False
+        waiting.pop(user_id, None)
         _forget(user_id)
         await query.answer("Cancelled")
-        text, markup = await build_menu(user_id, "install")
+        back = arg if arg in ("install", "cfg") else "install"
+        text, markup = await build_menu(user_id, back, data[4] if len(data) > 4 else "")
         return await edit_message(query.message, text, markup)
 
     if action in ("main", "list", "install"):
@@ -781,26 +822,30 @@ async def edit_plugins_menu(client, query):
             said = f"{len(found)} plugin folder(s), all already loaded."
         else:
             said = f"No plugin folders in {manager.plugins_dir}."
-        await query.answer(said, show_alert=True)
+        await answer_alert(query, said)
         text, markup = await build_menu(user_id, "list")
         return await edit_message(query.message, text, markup)
 
-    if action in ("on", "off"):
+    if action in ("on", "off", "reload"):
         if action == "on":
             ok, err = await manager.enable(arg)
             said = f"{arg} enabled."
+        elif action == "reload":
+            ok, err = await manager.reload(arg)
+            said = f"{arg} reloaded."
         else:
             ok, err = await manager.disable(arg)
             said = f"{arg} disabled."
-        await query.answer(said if ok else (err or "Failed."), show_alert=not ok)
+        if ok:
+            await query.answer(said)
+        else:
+            await answer_alert(query, err or "Failed.")
         text, markup = await build_menu(user_id, "view" if ok else "list", arg)
         return await edit_message(query.message, text, markup)
 
     if action == "rm":
         ok, err = await installer.uninstall(arg)
-        await query.answer(
-            f"Removed {arg}." if ok else (err or "Failed."), show_alert=True
-        )
+        await answer_alert(query, f"Removed {arg}." if ok else (err or "Failed."))
         text, markup = await build_menu(user_id, "list")
         return await edit_message(query.message, text, markup)
 
@@ -819,16 +864,20 @@ async def edit_plugins_menu(client, query):
         return await _stage_done(query, root, manifest, state["source"], state["url"])
 
     if action in ("get", "update"):
-        await query.answer("Fetching…")
+        await installer.fetch_index()
+        rec = manager.get(arg)
         if action == "get":
             item = installer.index_entry(arg)
-            if item is None:
-                return await query.answer("Not in the index any more.", show_alert=True)
+        else:
+            item = _index_item(rec) if rec else None
+        if action == "get" and item is None:
+            return await query.answer("Not in the index any more.", show_alert=True)
+        await query.answer("Fetching…")
+        if item:
             source = "github" if item.get("repo") else "market"
             url = item.get("repo") or item["url"]
             fetch = partial(installer.stage_entry, item)
         else:
-            rec = manager.get(arg)
             if (
                 rec is not None
                 and rec.url
@@ -849,14 +898,11 @@ async def edit_plugins_menu(client, query):
         try:
             stage, found = await fetch()
         except InstallError as err:
-            back = "view" if action == "update" and manager.get(arg) else "mkt"
-            text, markup = await build_menu(
-                user_id, back, arg if back == "view" else "0"
-            )
-            return await edit_message(
-                query.message, f"<b>Rejected</b> : <i>{err}</i>\n\n{text}", markup
-            )
+            if action == "update" and rec:
+                return await _reject(query, err, view="view", arg=arg)
+            return await _reject(query, err, view="mkt", arg="0")
         if action == "update":
+            _forget(user_id)
             pending[user_id] = {
                 "stage": stage,
                 "items": found[:1],
@@ -874,17 +920,11 @@ async def edit_plugins_menu(client, query):
         await query.answer("Installing packages…")
         await edit_message(
             query.message,
-            "<i>Installing " + ", ".join(state["missing"]) + "…</i>",
+            "<i>Installing " + escape(", ".join(state["missing"])) + "…</i>",
         )
         ok, err = await install_dependencies(state["missing"])
         if not ok:
-            _forget(user_id)
-            text, markup = await build_menu(user_id, "install")
-            return await edit_message(
-                query.message,
-                f"<b>Could not install</b> : <i>{err}</i>\n\n{text}",
-                markup,
-            )
+            return await _reject(query, err, "Could not install")
         return await _finish(
             query, state["staged"], state["manifest"], state["source"], state["url"]
         )
@@ -929,20 +969,25 @@ async def edit_plugins_menu(client, query):
             ("Type", kind),
             (
                 "Current",
-                f"<code>{'not set' if current in (None, '') else current}</code>",
+                f"<code>{'not set' if current in (None, '') else escape(str(current))}</code>",
             ),
         ]
         if bounds:
-            rows.append(("Limits", ", ".join(bounds)))
+            rows.append(("Limits", escape(", ".join(bounds))))
         if (spec or {}).get("description"):
-            rows.append(("About", f"<i>{spec['description']}</i>"))
+            rows.append(("About", f"<i>{escape(str(spec['description']))}</i>"))
         prompt = (
             _wz(f"{_var(arg)} Settings", rows)
             + f"\n\n<i>Send a valid value for <code>{_var(key)}</code>.</i>"
             + f"\n<b>Time Left</b> : <code>{INPUT_TIMEOUT} sec</code>"
         )
         return await _ask(
-            client, query, prompt, partial(_on_config, plugin=arg, key=key, spec=spec)
+            client,
+            query,
+            prompt,
+            partial(_on_config, plugin=arg, key=key, spec=spec),
+            back="cfg",
+            arg=arg,
         )
 
     if action == "upload":

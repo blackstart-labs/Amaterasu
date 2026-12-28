@@ -151,3 +151,41 @@ async def test_go_watchdog_registers_again_after_restart_or_outage(monkeypatch):
         await asyncio.wait_for(watcher, 1)
     # first sight, after the restart, after the outage
     assert len(registered) == 3
+
+
+@pytest.mark.asyncio
+async def test_publishing_metadata_evicts_the_older_copy_in_go(monkeypatch):
+    import base64
+    import sys
+    from types import ModuleType
+
+    bridge = load_bridge()
+    order = []
+
+    class Streams:
+        async def update_one(self, query, change, upsert):
+            order.append(("store", query["_id"], change["$set"]["expires_at"]))
+
+    db = ModuleType("bot.helper.ext_utils.db_handler")
+    db.database = SimpleNamespace(db=object(), filetolink_collection=lambda name: Streams())
+    monkeypatch.setitem(sys.modules, "bot.helper.ext_utils.db_handler", db)
+    monkeypatch.setenv("AMATERASU_GO_SOCKET", "x")
+    monkeypatch.setattr(bridge, "media_request", lambda *a: {
+        "token": "1:a", "app_id": 1, "app_hash": "", "start": 0, "end": 0,
+        "file_reference": base64.b64encode(b"r").decode(),
+    })
+
+    def request(req):
+        order.append((req.url.path, bridge_json(req)["key"]))
+        return httpx.Response(204)
+
+    def bridge_json(req):
+        import json
+
+        return json.loads(req.content)
+
+    monkeypatch.setattr(bridge, "go_client", lambda *a: httpx.AsyncClient(
+        transport=httpx.MockTransport(request), base_url="http://go"))
+    media = SimpleNamespace(file_id="f", file_size=5)
+    await bridge.publish_go_metadata(object(), -100, 7, media, "a.mkv")
+    assert order == [("store", "-100:7", 0), ("/v1/stream/forget", "-100:7")]

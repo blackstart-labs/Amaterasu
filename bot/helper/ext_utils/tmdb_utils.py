@@ -1,78 +1,15 @@
-import re
 from asyncio import Lock, sleep
-from urllib.parse import unquote
 
 from ... import LOGGER
 from ...core.config_manager import Config
 from .http_client import get_client
+from .smart_autorename_providers import TMDbProvider, select_best_candidate
 
 TMDB_SEARCH_URL = "https://api.themoviedb.org/3/search/multi"
 TMDB_IMAGE_URL = "https://image.tmdb.org/t/p/original"
 
-_QUALITY_TAGS = re.compile(
-    r"\b(?:\d{3,4}p|4k|x26[45]|h\.?26[45]|hevc|avc|xvid|divx|aac\d?|ac3|eac3|ddp?\d(?:\.\d)?"
-    r"|dts(?:-hd)?|truehd|atmos|hdr\d*|10bit|8bit|web-?dl|web-?rip|blu-?ray|bd-?rip"
-    r"|br-?rip|hd-?rip|dvd-?rip|hdts|cam-?rip|hdtv|remux|repack|esubs?|msubs?|subbed"
-    r"|dubbed|dsnp|amzn|hmax|hotstar|mkv|mp4|m4v|avi|webm|mpe?g|rar|zip|7z|part\d+)\b",
-    re.IGNORECASE,
-)
-_SITE_PREFIX = re.compile(
-    r"^\W*(?:www\.)?[\w-]+\.(?:com|net|org|xyz|me|in|to|co|cc|info|tv|link|app|online"
-    r"|site|club|work|icu|top|vip|pro|party|fun|cam|lol|sbs|ws)"
-    r"(?:\s*[-–—]+\s*|\s+)",
-    re.IGNORECASE,
-)
-
 _poster_cache = {}
 _tmdb_lock = Lock()
-
-
-def _tidy(title):
-    title = re.sub(r"\s-+\s", " ", title)
-    return re.sub(r"\s+", " ", title).strip(" -_.")
-
-
-def _final_clean(title):
-    base = re.sub(r"[\[\](){}]", " ", title)
-    return _tidy(_QUALITY_TAGS.sub(" ", base)) or _tidy(base)
-
-
-def clean_poster_title(raw_title):
-    title = unquote(raw_title)
-    title = re.sub(r"https?://\S+", " ", title)
-    title = re.sub(r"\b(?:t|telegram)\.me/\S+", " ", title, flags=re.IGNORECASE)
-    title = re.sub(r"\[[^\]]*\]", " ", title)
-    title = re.sub(r"[\[\](){}]", " ", title)
-    title = re.sub(r"\.\w{2,4}$", "", title)
-    title = _SITE_PREFIX.sub("", title)
-    title = re.sub(r"\bwww\S*", " ", title, flags=re.IGNORECASE)
-    title = title.replace("_", " ")
-    if _QUALITY_TAGS.search(title):
-        title = re.sub(r"-\w+$", "", title)
-    title = title.replace(".", " ")
-    title = re.sub(r"\s+", " ", title).strip()
-
-    for pattern in (
-        r"(?<!\w)S0*\d{1,2}\s?E\d{1,3}(?!\w)",
-        r"\bSeason\s+\d{1,2}\b",
-        r"(?<!\w)S0*\d{1,2}(?!\w)",
-        r"(?<!\w)(?:E|EP|EPISODE)\s?\d{1,4}(?!\w)",
-    ):
-        marker = re.search(pattern, title, re.IGNORECASE)
-        if marker:
-            head = title[: marker.start()].strip()
-            tail = title[marker.end() :].strip()
-            title = head if len(head) > 1 else tail
-            return _final_clean(title), None
-
-    years = list(re.finditer(r"\b(?:19|20)\d{2}\b", title))
-    if years:
-        last = years[-1]
-        head = title[: last.start()].strip()
-        tail = title[last.end() :].strip()
-        return _final_clean(head if len(head) > 1 else tail), last.group(0)
-
-    return _final_clean(title), None
 
 
 def _pick_image(images, as_doc):
@@ -98,7 +35,8 @@ def _tmdb_token():
     return str(Config.TMDB_ACCESS_TOKEN or "").strip()
 
 
-async def get_tmdb_poster_link(title, year=None, as_doc=False):
+async def get_tmdb_poster_link(title, year=None, as_doc=False, kind=None):
+    """Poster URL, "" when TMDb has no match, None when the lookup failed."""
     token = _tmdb_token()
     if not token:
         return None
@@ -122,25 +60,25 @@ async def get_tmdb_poster_link(title, year=None, as_doc=False):
             if resp.status_code == 401:
                 LOGGER.warning("TMDb authentication failed, check TMDB_ACCESS_TOKEN")
                 return None
-            if resp.status_code >= 500:
+            if resp.status_code == 429 or resp.status_code >= 500:
                 await sleep(2)
                 continue
             if resp.status_code != 200:
                 LOGGER.warning(f"TMDb returned {resp.status_code} for '{title}'")
                 return None
 
-            results = [r for r in resp.json().get("results", []) if r.get("media_type") != "person"]
-            if not results:
+            results = [
+                r
+                for r in resp.json().get("results", [])
+                if r.get("media_type") != "person" and (not kind or r.get("media_type") == kind)
+            ]
+            first, _ = select_best_candidate(
+                title, results, TMDbProvider._titles, TMDbProvider._year, year
+            )
+            if not first:
                 LOGGER.info(f"No TMDb results for '{title}'")
-                return None
+                return ""
 
-            first = results[0]
-            if year:
-                for result in results:
-                    date = result.get("release_date") or result.get("first_air_date") or ""
-                    if date.startswith(year):
-                        first = result
-                        break
             media_type = first.get("media_type", "movie")
 
             img_params = {"include_image_language": "en,null"}
@@ -162,7 +100,7 @@ async def get_tmdb_poster_link(title, year=None, as_doc=False):
             fallback = (poster or backdrop) if as_doc else (backdrop or poster)
             if fallback:
                 return f"{TMDB_IMAGE_URL}{fallback}"
-            return None
+            return ""
         except Exception as e:
             LOGGER.warning(f"TMDb request failed ({attempt + 1}/3): {e}")
             await sleep(1)
@@ -171,24 +109,33 @@ async def get_tmdb_poster_link(title, year=None, as_doc=False):
 
 async def get_auto_thumbnail(filename, as_doc=False):
     from .media_utils import download_image_thumb
+    from .smart_autorename import SmartMediaType, parse_smart_filename
 
     if not _tmdb_token():
         return None
 
-    title, year = clean_poster_title(filename)
-    if len(title) < 2:
+    ctx = parse_smart_filename(filename)
+    if not ctx.title:
         return None
+    kind = None
+    if ctx.season is not None:
+        kind = "tv"
+    elif ctx.media_type == SmartMediaType.MOVIE and ctx.year:
+        kind = "movie"
 
-    key = (title, year, as_doc)
+    key = (ctx.title, ctx.year, as_doc, kind)
     async with _tmdb_lock:
         poster_url = _poster_cache.get(key)
-        if not poster_url:
-            poster_url = await get_tmdb_poster_link(title, year, as_doc)
-            if not poster_url:
+        if poster_url is None:
+            poster_url = await get_tmdb_poster_link(ctx.title, ctx.year, as_doc, kind)
+            if poster_url is None:
                 return None
             if len(_poster_cache) > 200:
                 _poster_cache.clear()
             _poster_cache[key] = poster_url
-            LOGGER.info(f"Auto thumbnail for '{title}': {poster_url}")
+            if poster_url:
+                LOGGER.info(f"Auto thumbnail for '{ctx.title}': {poster_url}")
+    if not poster_url:
+        return None
 
     return await download_image_thumb(poster_url) or None

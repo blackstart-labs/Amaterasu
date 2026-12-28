@@ -10,6 +10,16 @@ _EXPLICIT_EPISODE = (
 _SEASON_DIRECTORY = re.compile(r"^(?:season|s)[ ._-]*(\d{1,3})$", re.I)
 
 
+_SAMPLE = re.compile(r"(?:^|/)samples?/|(?:^|/)sample(?:[._-][^/]*)?$|[._-]sample$", re.I)
+
+
+def sample_files(names):
+    """Names of release samples, or none when nothing else would remain."""
+    samples = {name for name in names
+               if _SAMPLE.search(re.sub(r"\.\w{1,5}$", "", str(name).replace("\\", "/")))}
+    return samples if len(samples) < len(set(names)) else set()
+
+
 def natural_key(value):
     normalized = str(value).replace("\\", "/")
     parts = tuple(

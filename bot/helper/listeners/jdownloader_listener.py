@@ -32,10 +32,19 @@ async def _on_download_complete(gid):
                     package_ids=jd_downloads[gid]["ids"],
                 )
         await jd_heavy_lock.acquire()
+        held = True
+
+        async def release():
+            nonlocal held
+            if held:
+                held = False
+                await jd_heavy_lock.release()
+
+        task.listener.release_heavy_lock = release
         try:
             await task.listener.on_download_complete()
         finally:
-            await jd_heavy_lock.release()
+            await release()
         if intervals["stopAll"]:
             return
         async with jd_listener_lock:

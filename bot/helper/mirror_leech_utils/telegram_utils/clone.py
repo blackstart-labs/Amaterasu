@@ -1,19 +1,25 @@
 from asyncio import sleep
 from time import time
 
+from pyrogram.enums import ChatType
 from pyrogram.errors import (
     ChannelPrivate,
     ChatAdminRequired,
+    ChatRestricted,
     ChatSendMediaForbidden,
     ChatWriteForbidden,
+    InputUserDeactivated,
     PeerIdInvalid,
     UserBannedInChannel,
+    UserIsBlocked,
 )
 
 from .... import LOGGER
 from ....core.config_manager import Config
+from ....core.tg_client import TgClient
 from ...ext_utils.filter_utils import file_name_of, size_of
 from ...telegram_helper.tg_copy import (
+    FLOOD_ERRORS,
     FORWARD_BATCH,
     CopyAborted,
     CopyRestricted,
@@ -34,17 +40,49 @@ DEST_FATAL = (
     ChannelPrivate,
     PeerIdInvalid,
     ChatAdminRequired,
+    ChatRestricted,
+    InputUserDeactivated,
     UserBannedInChannel,
+    UserIsBlocked,
 )
+
+
+async def reachable_dests(client, dests, user_id):
+    """Split clone targets into usable ``(chat_id, topic)`` seats and dead ones.
+
+    The bot and the owner's session act for whoever runs /clone, so they only
+    write to that user's own PM and to chats the bot is in. A user's own
+    session may write wherever its account can.
+    """
+    shared = client in (TgClient.bot, TgClient.user)
+    seats, dead = [], []
+    for chat_id, thread_id in dests:
+        try:
+            if client is TgClient.bot:
+                chat = await client.get_chat(chat_id)
+            else:
+                chat = await TgClient.get_user_chat(chat_id, client)
+            if shared and chat.id != user_id:
+                if chat.type in (ChatType.PRIVATE, ChatType.BOT):
+                    raise ValueError("only your own PM is allowed")
+                if client is TgClient.user:
+                    await TgClient.bot.get_chat_member(chat.id, "me")
+        except Exception as err:
+            LOGGER.warning(f"clone destination {chat_id} is unusable: {err}")
+            dead.append((chat_id, str(err) or type(err).__name__))
+            continue
+        if (chat.id, thread_id) not in seats:
+            seats.append((chat.id, thread_id))
+    return seats, dead
 
 
 def clone_limit():
     return Config.CLONE_TG_LIMIT or 0
 
 
-def restricted_runs(ids, cap=3):
+def restricted_runs(ids):
     if not ids:
-        return [], 0
+        return []
     ordered = sorted(set(ids))
     runs = [[ordered[0], ordered[0]]]
     for one in ordered[1:]:
@@ -52,7 +90,7 @@ def restricted_runs(ids, cap=3):
             runs[-1][1] = one
         else:
             runs.append([one, one])
-    return [(lo, hi) for lo, hi in runs[:cap]], len(runs)
+    return [(lo, hi) for lo, hi in runs]
 
 
 def group_runs(messages):
@@ -142,12 +180,15 @@ class FilteredStream:
 
 
 class TelegramClone:
-    def __init__(self, listener, client, stream, dests, total, forward=False):
+    def __init__(
+        self, listener, client, stream, dests, total, forward=False, first_id=1
+    ):
         self.listener = listener
         self._client = client
         self._stream = stream
         self._dests = list(dests)
         self._total = max(1, total)
+        self._first_id = first_id
         self._copier = TgCopier(
             client,
             cancel=lambda: self.listener.is_cancelled,
@@ -158,7 +199,8 @@ class TelegramClone:
         self._pace = 0.0
         self._clean = 0
         self._flooded_at = 0
-        self.seen = 0
+        self.finished = False
+        self.stopped = ""
         self.units = 0
         self.planned = 0
         self.copied = 0
@@ -176,6 +218,15 @@ class TelegramClone:
     @property
     def live_dests(self):
         return len(self._dests)
+
+    @property
+    def problem(self):
+        """Why nothing was copied, when forwarding was not restricted."""
+        if self.stopped:
+            return self.stopped
+        if self.failed:
+            return self.failed[0][1]
+        return "; ".join(f"{chat}: {reason}" for chat, reason in self.dead_dests)
 
     @property
     def floods(self):
@@ -221,6 +272,7 @@ class TelegramClone:
 
     async def _fan_out(self, units):
         landed = 0
+        missed = False
         ids = [one.id for unit in units for one in unit]
         source = units[0][0].chat.id
         for seat in list(self._dests):
@@ -235,20 +287,22 @@ class TelegramClone:
             except CopyRestricted:
                 self.restricted.extend(ids)
                 return False
-            except CopyAborted:
+            except (CopyAborted, *FLOOD_ERRORS):
                 raise
             except DEST_FATAL as err:
                 self._kill_dest(seat, type(err).__name__)
                 continue
             except Exception as err:
-                self.failures += 1
+                missed = True
                 if len(self.failed) < FAILED_KEEP:
                     self.failed.append((ids[0], str(err)))
-                LOGGER.error(f"clone failed at {ids[0]}: {err}")
-                return False
+                LOGGER.error(f"clone failed at {ids[0]} for {seat[0]}: {err}")
+                continue
             landed += 1
             if not self.first_link:
                 self.first_link = message_link(sent)
+        if missed:
+            self.failures += len(ids)
         return landed > 0
 
     async def _jobs(self):
@@ -275,6 +329,7 @@ class TelegramClone:
 
     async def relay(self):
         streak = 0
+        self._start = time()
         jobs = self._jobs()
         try:
             async for units in jobs:
@@ -287,10 +342,11 @@ class TelegramClone:
                 self.listener.size = self.planned
                 self.listener.subname = self._label(units)
                 self.listener.subsize = weight
+                # Ids, not copies: filtered and deleted messages are progress too.
+                position = units[-1][-1].id - self._first_id + 1
                 if self._protected(units[0]):
                     self.restricted.extend(one.id for unit in units for one in unit)
-                    self.seen += span
-                    self.listener.proceed_count = self.seen
+                    self.listener.proceed_count = position
                     streak += 1
                     if streak >= RESTRICTED_STREAK and not self.copied:
                         LOGGER.info(
@@ -302,6 +358,10 @@ class TelegramClone:
                     sent = await self._fan_out(units)
                 except CopyAborted:
                     break
+                except FLOOD_ERRORS as err:
+                    self.stopped = f"Telegram asked to wait {err.value} seconds"
+                    LOGGER.warning(f"clone stopped at {units[0][0].id}: {self.stopped}")
+                    break
                 if sent:
                     streak = 0
                     self.copied += span
@@ -311,9 +371,10 @@ class TelegramClone:
                     if streak >= RESTRICTED_STREAK and not self.copied:
                         LOGGER.info("clone stopped early, nothing is copyable")
                         break
-                self.seen += span
-                self.listener.proceed_count = self.seen
+                self.listener.proceed_count = position
                 await self._breathe()
+            else:
+                self.finished = True
         finally:
             await jobs.aclose()
         return self.copied

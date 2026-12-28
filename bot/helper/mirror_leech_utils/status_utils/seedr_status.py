@@ -1,5 +1,4 @@
 from .... import LOGGER
-from ....core.seedr_client import seedr
 from ...ext_utils.status_utils import (
     EngineStatus,
     MirrorStatus,
@@ -9,10 +8,11 @@ from ...ext_utils.status_utils import (
 
 
 class SeedrStatus:
-    def __init__(self, listener, torrent_id, seedr_client=None):
+    def __init__(self, listener, torrent_id, seedr_client, gid):
         self.listener = listener
         self._torrent_id = torrent_id
-        self._seedr = seedr_client or seedr
+        self._seedr = seedr_client
+        self._gid = gid
         self._info = {}
         self.engine = EngineStatus().STATUS_SEEDR
 
@@ -50,7 +50,7 @@ class SeedrStatus:
         return self
 
     def gid(self):
-        return str(self._torrent_id)
+        return self._gid
 
     async def cancel_task(self):
         self.listener.is_cancelled = True

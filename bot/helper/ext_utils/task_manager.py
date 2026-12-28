@@ -1,7 +1,5 @@
-from asyncio import Event, Semaphore, gather
-from html import escape
+from asyncio import Event, gather
 from time import time
-from urllib.parse import quote, urljoin
 
 from ... import (
     LOGGER,
@@ -24,24 +22,6 @@ from .files_utils import get_base_name, check_storage_threshold
 from .links_utils import is_gdrive_id, is_rclone_path
 from .status_utils import get_readable_time, get_readable_file_size, get_specific_tasks
 
-# Phase 3.5 — upload parallelism semaphore. Limits concurrent uploads
-# to Config.UPLOAD_PARALLELISM (default 3). Downloads proceed at their
-# own pace; the download→upload handoff acquires this semaphore.
-_upload_semaphore = None
-
-
-def get_upload_semaphore():
-    """Return the upload semaphore, creating it lazily on first use.
-    Reads Config.UPLOAD_PARALLELISM at creation time — operators who
-    change this config must restart the bot for it to take effect."""
-    global _upload_semaphore
-    if _upload_semaphore is None:
-        limit = max(1, int(getattr(Config, "UPLOAD_PARALLELISM", 3) or 3))
-        _upload_semaphore = Semaphore(limit)
-        LOGGER.info(f"Upload parallelism: {limit} concurrent uploads")
-    return _upload_semaphore
-
-
 async def stop_duplicate_check(listener):
     if getattr(listener, "skip_stop_duplicate", False):
         return False, None
@@ -62,7 +42,7 @@ async def stop_duplicate_check(listener):
         )
         or 0
     )
-    if min_size and getattr(listener, "size", 0):
+    if min_size and (getattr(listener, "size", 0) or 0) > 0:
         min_size_bytes = min_size * 1024 * 1024
         if listener.size < min_size_bytes:
             LOGGER.info(
@@ -98,10 +78,12 @@ async def stop_duplicate_check(listener):
             button = await get_telegraph_list(telegraph_content)
             return msg, button
 
-    # "mega:" and hoster/YouTube dests also match the rclone path regex
+    # "mega:" and hoster/YouTube dests also match the rclone path regex; "mrcc:"
+    # uses the user's own remotes, which the index does not cover
     elif (
         is_rclone_path(listener.up_dest)
         and listener.up_dest != "mega:"
+        and not listener.up_dest.startswith("mrcc:")
         and not getattr(listener, "is_uphoster", False)
         and not getattr(listener, "is_yt", False)
     ):
@@ -115,49 +97,29 @@ async def stop_duplicate_check(listener):
 
 async def _rclone_stop_duplicate_check(name):
     """Look for an exact (case-insensitive) name match in rc_search's cached
-    global index of RCLONE_REMOTE and return /list-style inline results."""
-    from ...modules.rc_search import _base_path, _remote, format_size, search_files
+    index of RCLONE_REMOTE. The error card escapes HTML, so links are buttons."""
+    from ...modules.rc_search import remote_path, search_files, serve_link
     from .bot_utils import cmd_exec
 
-    remote = _remote()
-    # rc_search indexes RCLONE_REMOTE only; without it lsjson would list the cwd
-    if not remote:
-        return False, None
-
-    files = await sync_to_async(search_files)
-    if not files:
-        return False, None
-
-    matched = [f for f in files if f["Name"].lower() == name.lower()]
+    matched = [f for f in await search_files() or () if f["Name"].lower() == name.lower()]
     if not matched:
         return False, None
 
     msg = "File/Folder is already available in Rclone Destination.\n"
-    msg += f"┠ <b>Duplicates Found:</b> {len(matched)}"
-
-    serve_url = Config.RCLONE_SERVE_URL
-    base = _base_path()
-    for i, f in enumerate(matched[:10], 1):
+    msg += f"Duplicates Found: {len(matched)}"
+    buttons = ButtonMaker()
+    has_links = False
+    for i, f in enumerate(matched, 1):
         is_dir = f.get("IsDir", False)
         path = f["Path"]
-        size = "Folder" if is_dir else format_size(f.get("Size", 0))
+        size = "Folder" if is_dir else get_readable_file_size(f.get("Size", 0))
+        msg += f"\n{i}. {path} ({size})"
+        if i > 10:  # every link button costs an rclone call
+            continue
 
-        msg += f"\n┠ <b>{i}.</b> {escape(f['Name'])}\n"
-        msg += f"┠ <b>Size:</b> {size}"
-
-        links = []
-        if serve_url:
-            url_path = path
-            if base and url_path.startswith(f"{base}/"):
-                url_path = url_path[len(base) + 1 :]
-            url_path = quote(f"{base}/{url_path}".lstrip("/"))
-            remote_name = remote.split(":", 1)[0] if ":" in remote else ""
-            if Config.RCLONE_USE_REMOTE_PREFIX and remote_name:
-                url_path = f"{quote(remote_name)}/{url_path}"
-            public_link = urljoin(serve_url + "/", url_path)
-            if is_dir:
-                public_link += "/"
-            links.append(f'<a href="{escape(public_link)}">Rclone Link</a>')
+        if link := serve_link(path, is_dir):
+            buttons.url_button(f"{i}. Rclone Link", link)
+            has_links = True
 
         # Native cloud link via `rclone link` (best effort)
         try:
@@ -167,21 +129,16 @@ async def _rclone_stop_duplicate_check(name):
                     "link",
                     "--config",
                     "rclone.conf",
-                    f"{remote}{path}",
+                    remote_path(path),
                 ]
             )
             if code == 0 and res.strip():
-                links.append(f'<a href="{escape(res.strip())}">Cloud Link</a>')
+                buttons.url_button(f"{i}. Cloud Link", res.strip())
+                has_links = True
         except Exception as e:
             LOGGER.debug(f"rclone link failed for {path}: {e}")
 
-        if links:
-            msg += f"\n┠ <b>Links:</b> {' | '.join(links)}"
-
-    if len(matched) > 10:
-        msg += f"\n┠ ... and {len(matched) - 10} more."
-
-    return msg, None
+    return msg, buttons.build_menu(2) if has_links else None
 
 
 async def check_running_tasks(listener, state="dl"):
@@ -396,7 +353,12 @@ async def limit_checker(listener, yt_playlist=0):
         ]
         limit_exceeded = await recurr_limits(extra_limits)
 
-        if Config.STORAGE_LIMIT and not listener.is_clone:
+        # Staged torrents keep STORAGE_LIMIT free for every batch instead.
+        if (
+            Config.STORAGE_LIMIT
+            and not listener.is_clone
+            and not getattr(listener, "is_staged_qbit", False)
+        ):
             limit = Config.STORAGE_LIMIT * 1024**3
             if not await check_storage_threshold(
                 size, limit, any([listener.compress, listener.extract])
@@ -520,12 +482,8 @@ async def check_blacklisted_keywords(listener, name_or_link=None):
     for kw in listener.blacklisted_keywords:
         if not kw:
             continue
-        kw_clean = kw.lower().strip()
-        pattern = (
-            r"(^|[\s_.\-+=!\[\]()/\\])"
-            + re.escape(kw_clean)
-            + r"($|[\s_.\-+=!\[\]()/\\])"
-        )
+        # Any non-alphanumeric character ends a word, "_", "&" and "," included.
+        pattern = rf"(?<![^\W_]){re.escape(kw.lower().strip())}(?![^\W_])"
         if re.search(pattern, text):
             return True, kw
     return False, None

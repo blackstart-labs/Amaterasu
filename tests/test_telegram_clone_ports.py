@@ -70,10 +70,8 @@ def test_message_filter_rejects_bad_input():
 def test_group_runs_keeps_albums_together_and_restricted_runs_ranges():
     units = group_runs([msg(1), msg(2, group="a"), msg(3, group="a"), msg(4, group="b"), msg(5)])
     assert [[m.id for m in unit] for unit in units] == [[1], [2, 3], [4], [5]]
-    runs, total = restricted_runs([9, 3, 4, 5, 7, 4, 12], cap=2)
-    assert runs == [(3, 5), (7, 7)]
-    assert total == 4
-    assert restricted_runs([]) == ([], 0)
+    assert restricted_runs([9, 3, 4, 5, 7, 4, 12]) == [(3, 5), (7, 7), (9, 9), (12, 12)]
+    assert restricted_runs([]) == []
 
 
 class _Client:

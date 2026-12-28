@@ -86,6 +86,7 @@ async def test_mirror_destination(source, enabled, destination, category, expect
         ffmpeg_cmds=None,
         _prepare_leech_dumps=AsyncMock(),
         is_token_exists=AsyncMock(),
+        _check_user_input=AsyncMock(),
     )
 
     await namespace["before_start"](task, auto_drive_category=True)
@@ -179,11 +180,14 @@ async def test_drive_picker(actions, expected):
 
 @pytest.mark.asyncio
 async def test_file_completion_uses_selected_category_index():
-    config = NS(INCOMPLETE_TASK_NOTIFIER=False, INC_TASK_RESUME=False, SHOW_CLOUD_LINK=True)
+    config = NS(INCOMPLETE_TASK_NOTIFIER=False, INC_TASK_RESUME=False, SHOW_CLOUD_LINK=True,
+                USER_DAILY_QUOTA_GB=1, USER_MONTHLY_QUOTA_GB=0)
+    usage = AsyncMock()
     send = AsyncMock()
     namespace = dict(
         Config=config,
         LOGGER=NS(info=lambda *_args: None),
+        database=NS(add_user_daily_usage=usage),
         send_message=send,
         ButtonMaker=Buttons,
         ButtonStyle=NS(PRIMARY=1),
@@ -210,6 +214,7 @@ async def test_file_completion_uses_selected_category_index():
         is_leech=False,
         is_merge=False,
         name="Example File.mp4",
+        user_id=17,
         size=1,
         message=NS(date=NS(timestamp=lambda: 0)),
         mode=("Telegram", "Drive"),
@@ -225,6 +230,7 @@ async def test_file_completion_uses_selected_category_index():
     await namespace["on_upload_complete"](
         task, "https://drive.google.com/file/d/mock", 1, 0, "video/mp4"
     )
+    usage.assert_awaited_once_with(17, 1)
 
     urls = [url for _, url in send.await_args.args[2]]
     assert "https://index.example.test/movies/Example%20File.mp4" in urls

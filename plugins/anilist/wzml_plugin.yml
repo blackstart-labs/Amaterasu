@@ -1,5 +1,5 @@
 name: anilist
-version: "1.0.0"
+version: "1.0.1"
 author: Amaterasu
 description: Search AniList for anime, characters and manga
 license: MIT
@@ -48,7 +48,7 @@ config_schema:
     description: HTML caption template. Leave empty for the built-in one.
   description_limit:
     type: integer
-    default: 500
-    min: 100
+    default: 0
+    min: 0
     max: 2000
-    description: How much of the synopsis to keep
+    description: How much of the synopsis to keep (0 = all of it)

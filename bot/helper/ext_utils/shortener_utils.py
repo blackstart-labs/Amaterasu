@@ -1,6 +1,6 @@
 from base64 import b64encode
 from random import choice, random
-from asyncio import sleep as asleep
+from asyncio import sleep as asleep, to_thread
 from urllib.parse import quote
 
 from cloudscraper import create_scraper
@@ -16,11 +16,16 @@ async def short_url(longurl, attempt=0):
     if attempt >= 4:
         return longurl
 
-    cget = create_scraper().request
+    request = create_scraper().request
+
+    async def cget(*args, **kwargs):
+        # A blocking call: on the event loop it froze the whole bot.
+        return await to_thread(request, *args, timeout=20, **kwargs)
+
     disable_warnings()
     try:
         if Config.PROTECTED_API:
-            res = cget("GET", Config.PROTECTED_API, params={"url": longurl}).json()
+            res = (await cget("GET", Config.PROTECTED_API, params={"url": longurl})).json()
             if res.get("status") == "success":
                 return res["url"]
             raise Exception(f"Protected API Error: {res}")
@@ -29,9 +34,9 @@ async def short_url(longurl, attempt=0):
         if "shorte.st" in _shortener:
             headers = {"public-api-token": _shortener_api}
             data = {"urlToShorten": quote(longurl)}
-            return cget(
+            return (await cget(
                 "PUT", "https://api.shorte.st/v1/data/url", headers=headers, data=data
-            ).json()["shortenedUrl"]
+            )).json()["shortenedUrl"]
         elif "linkvertise" in _shortener:
             url = quote(b64encode(longurl.encode("utf-8")))
             linkvertise = [
@@ -43,36 +48,36 @@ async def short_url(longurl, attempt=0):
             return choice(linkvertise)
         elif "bitly.com" in _shortener:
             headers = {"Authorization": f"Bearer {_shortener_api}"}
-            return cget(
+            return (await cget(
                 "POST",
                 "https://api-ssl.bit.ly/v4/shorten",
                 json={"long_url": longurl},
                 headers=headers,
-            ).json()["link"]
+            )).json()["link"]
         elif "ouo.io" in _shortener:
-            return cget(
+            return (await cget(
                 "GET", f"http://ouo.io/api/{_shortener_api}?s={longurl}"
-            ).text
+            )).text
         elif "cutt.ly" in _shortener:
-            return cget(
+            return (await cget(
                 "GET",
                 f"http://cutt.ly/api/api.php?key={_shortener_api}&short={longurl}",
-            ).json()["url"]["shortLink"]
+            )).json()["url"]["shortLink"]
         else:
-            res = cget(
+            res = (await cget(
                 "GET",
                 f"https://{_shortener}/api?api={_shortener_api}&url={quote(longurl)}",
-            ).json()
+            )).json()
             shorted = res["shortenedUrl"]
             if not shorted:
-                shrtco_res = cget(
+                shrtco_res = (await cget(
                     "GET", f"https://api.shrtco.de/v2/shorten?url={quote(longurl)}"
-                ).json()
+                )).json()
                 shrtco_link = shrtco_res["result"]["full_short_link"]
-                res = cget(
+                res = (await cget(
                     "GET",
                     f"https://{_shortener}/api?api={_shortener_api}&url={shrtco_link}",
-                ).json()
+                )).json()
                 shorted = res["shortenedUrl"]
             if not shorted:
                 shorted = longurl

@@ -38,6 +38,7 @@ VERIFY_TIMEOUT = 0
 LOGIN_PASS = ""
 SET_COMMANDS = True
 TIMEZONE = ""
+AUTO_RESTART = True  # Daily 06:00 restart; waits until no task is running.
 
 # ==========================================
 # 3. CHAT & PERMISSIONS
@@ -241,25 +242,9 @@ MULTI_TOKEN3 = ""
 # BIN_CHANNEL and LEECH_DUMP_CHAT, then promotes them at startup.
 AUTO_PROVISION_STREAM_BOTS = False
 
-# Token System (FileToLink)
-TOKEN_ENABLED = False
-TOKEN_TTL_HOURS = 0
-
 # URL Shortener (FileToLink)
 SHORTEN_ENABLED = False
 SHORTEN_MEDIA_LINKS = False
-URL_SHORTENER_API_KEY = ""
-URL_SHORTENER_SITE = ""
-
-# Global Rate Limiting (FileToLink)
-GLOBAL_RATE_LIMIT = False
-MAX_GLOBAL_REQUESTS_PER_MINUTE = 0
-
-# Session Rate Limiting (FileToLink)
-RATE_LIMIT_ENABLED = False
-MAX_FILES_PER_PERIOD = 0
-RATE_LIMIT_PERIOD_MINUTES = 0
-MAX_QUEUE_SIZE = 0
 
 # ==========================================
 # 15. DYNAMIC STREAMING WEB SERVER
@@ -276,10 +261,7 @@ CLOUDFLARE_TUNNEL_TARGET = ""
 CLOUDFLARE_TUNNEL_METRICS = "127.0.0.1:49312"
 CLOUDFLARE_TUNNEL_AUTO_URL = True
 NAME = ""
-SLEEP_THRESHOLD = 0
-WORKERS = 0
 BIND_ADDRESS = ""
-PING_INTERVAL = 0
 
 # ==========================================
 # 16. MISCELLANEOUS / EXTERNAL
@@ -416,14 +398,6 @@ PLAYLIST_PARALLELISM = 3
 AUTO_SUBTITLES = False
 SUBTITLE_LANGS = "en"
 OPENSUBTITLES_API = ""
-
-# Additional rclone upload remotes. Set to the rclone
-# remote name configured via `rclone config`.
-RCLONE_SFTP_REMOTE = ""
-RCLONE_WEBDAV_REMOTE = ""
-RCLONE_B2_REMOTE = ""
-RCLONE_ONEDRIVE_REMOTE = ""
-RCLONE_DROPBOX_REMOTE = ""
 
 # Auto-detected at startup. Do NOT set manually.
 IS_PREMIUM_BOT = False

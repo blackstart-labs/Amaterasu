@@ -9,15 +9,24 @@ import asyncio
 import re
 import sys
 import types
-from html import escape
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote, urljoin
 
 import pytest
 
 ROOT = Path(__file__).parents[1]
 TM = "bot/helper/ext_utils/task_manager.py"
+
+
+class FakeButtons:
+    def __init__(self):
+        self.links = []
+
+    def url_button(self, label, link):
+        self.links.append((label, link))
+
+    def build_menu(self, _cols):
+        return self.links
 
 
 def _fresh_namespace(drive_calls, drive_result=(None, 0)):
@@ -55,11 +64,7 @@ def _fresh_namespace(drive_calls, drive_result=(None, 0)):
         "__package__": "bot.helper.ext_utils",
         "__name__": "bot.helper.ext_utils.task_manager",
         "LOGGER": SimpleNamespace(info=lambda *a, **k: None),
-        "Config": SimpleNamespace(
-            STOP_DUPLICATE_MIN_SIZE=0,
-            RCLONE_SERVE_URL="",
-            RCLONE_USE_REMOTE_PREFIX=True,
-        ),
+        "Config": SimpleNamespace(STOP_DUPLICATE_MIN_SIZE=0),
         "BinConfig": SimpleNamespace(RCLONE_NAME="rclone"),
         "GoogleDriveSearch": FakeDriveSearch,
         "sync_to_async": sync_to_async,
@@ -68,9 +73,7 @@ def _fresh_namespace(drive_calls, drive_result=(None, 0)):
         "get_readable_file_size": lambda s: f"{s}B",
         "is_gdrive_id": ns["is_gdrive_id"],
         "is_rclone_path": ns["is_rclone_path"],
-        "escape": escape,
-        "quote": quote,
-        "urljoin": urljoin,
+        "ButtonMaker": FakeButtons,
     }
     exec(compile(ast.Module(nodes, type_ignores=[]), TM, "exec"), namespace)
     return namespace
@@ -78,12 +81,15 @@ def _fresh_namespace(drive_calls, drive_result=(None, 0)):
 
 @pytest.fixture
 def fake_rclone(monkeypatch):
-    state = {"files": [], "remote": "gd:", "base": "", "cmds": []}
+    state = {"files": [], "serve": "", "cmds": []}
     rc = types.ModuleType("bot.modules.rc_search")
-    rc.search_files = lambda: state["files"]
-    rc.format_size = lambda size: f"{size} B"
-    rc._remote = lambda: state["remote"]
-    rc._base_path = lambda: state["base"]
+
+    async def search_files():
+        return state["files"]
+
+    rc.search_files = search_files
+    rc.remote_path = lambda path: f"gd:{path}"
+    rc.serve_link = lambda path, is_dir=False: state["serve"] and f"{state['serve']}/{path}"
 
     async def cmd_exec(cmd):
         state["cmds"].append(cmd)
@@ -161,33 +167,35 @@ def test_min_size_skip_user_overrides_config():
         )
     )
     assert msg and len(calls) == 1
+    # an unknown size (-1) is not a small one
+    assert run(ns["stop_duplicate_check"](_listener(size=-1)))[0] and len(calls) == 2
     # big enough files are still checked
     msg, _ = run(ns["stop_duplicate_check"](_listener(size=200 * 1024 * 1024)))
-    assert msg and len(calls) == 2
+    assert msg and len(calls) == 3
 
 
 def test_rclone_branch_match(fake_rclone):
     fake_rclone["files"] = [
         {"Name": "movie.MKV", "Path": "Media/movie.MKV", "Size": 10, "IsDir": False},
-        {"Name": "<b>x</b>", "Path": "Media/<b>x</b>", "IsDir": True},
+        {"Name": "Show", "Path": "Media/Show", "IsDir": True},
         {"Name": "other.mkv", "Path": "other.mkv", "Size": 1},
     ]
-    fake_rclone["base"] = "Media"
+    fake_rclone["serve"] = "https://serve.example"
     ns = _fresh_namespace([])
-    ns["Config"].RCLONE_SERVE_URL = "https://serve.example"
     msg, button = run(ns["stop_duplicate_check"](_listener(up_dest="gd:Media")))
-    assert button is None
-    assert "Duplicates Found:</b> 1" in msg
-    assert "movie.MKV" in msg and "10 B" in msg
-    assert 'href="https://serve.example/gd/Media/movie.MKV"' in msg
-    assert 'href="https://cloud.example/x">Cloud Link' in msg
+    # The error card escapes HTML, so the text is plain and links are buttons.
+    assert "Duplicates Found: 1" in msg and "<" not in msg
+    assert "Media/movie.MKV (10B)" in msg
+    assert button == [
+        ("1. Rclone Link", "https://serve.example/Media/movie.MKV"),
+        ("1. Cloud Link", "https://cloud.example/x"),
+    ]
     assert fake_rclone["cmds"] == [
         ["rclone", "link", "--config", "rclone.conf", "gd:Media/movie.MKV"]
     ]
 
-    msg, _ = run(ns["stop_duplicate_check"](_listener(up_dest="gd:Media", name="<b>x</b>")))
-    assert "&lt;b&gt;x&lt;/b&gt;" in msg and "<b>x</b>" not in msg
-    assert "Folder" in msg and 'Media/%3Cb%3Ex%3C/b%3E/"' in msg
+    msg, _ = run(ns["stop_duplicate_check"](_listener(up_dest="gd:Media", name="show")))
+    assert "Media/Show (Folder)" in msg
 
 
 def test_rclone_branch_no_match_and_non_rclone_dests(fake_rclone):
@@ -196,7 +204,9 @@ def test_rclone_branch_no_match_and_non_rclone_dests(fake_rclone):
     assert run(ns["stop_duplicate_check"](_listener(up_dest="gd:", name="nope"))) == (False, None)
     assert run(ns["stop_duplicate_check"](_listener(up_dest="mega:"))) == (False, None)
     assert run(ns["stop_duplicate_check"](_listener(up_dest="gofile:", is_uphoster=True))) == (False, None)
-    fake_rclone["remote"] = ""
+    # The user's own rclone.conf is not what the index covers.
+    assert run(ns["stop_duplicate_check"](_listener(up_dest="mrcc:gd:"))) == (False, None)
+    fake_rclone["files"] = None
     assert run(ns["stop_duplicate_check"](_listener(up_dest="gd:"))) == (False, None)
     assert fake_rclone["cmds"] == []
 

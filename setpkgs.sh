@@ -55,10 +55,10 @@ if [ "$ARIA2C" != "EXTERNAL_ARIA2" ]; then
     fi
 
     if [ -n "$tracker_list" ]; then
-        $ARIA2_CMD --conf-path=configs/aria2/aria2.conf --daemon=true --rpc-listen-all=true --bt-tracker="[$tracker_list]"
+        $ARIA2_CMD --conf-path=configs/aria2/aria2.conf --daemon=true --rpc-secret="$ARIA2_RPC_SECRET" --bt-tracker="[$tracker_list]"
     else
         echo "[setpkgs.sh] Warning: could not fetch tracker list; starting aria2 without extra trackers"
-        $ARIA2_CMD --conf-path=configs/aria2/aria2.conf --daemon=true --rpc-listen-all=true
+        $ARIA2_CMD --conf-path=configs/aria2/aria2.conf --daemon=true --rpc-secret="$ARIA2_RPC_SECRET"
     fi
 fi
 

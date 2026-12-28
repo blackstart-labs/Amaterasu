@@ -84,7 +84,7 @@ async def add_rclone_download(listener, path):
         res = await cmd_exec(cmd2)
         if res[2] != 0:
             if res[2] != -9:
-                msg = f"Error: While getting rclone stat/size. Path: {remote}:{listener.link}. Stderr: {res[1][:4000]}"
+                msg = f"Error: While getting rclone stat/size. Path: {remote}:{listener.link}. Stderr: {res[1]}"
                 await listener.on_download_error(msg)
             return
         try:
@@ -100,7 +100,7 @@ async def add_rclone_download(listener, path):
         if res1[2] != 0 or res2[2] != 0:
             if res1[2] != -9:
                 err = res1[1] or res2[1]
-                msg = f"Error: While getting rclone stat/size. Path: {remote}:{listener.link}. Stderr: {err[:4000]}"
+                msg = f"Error: While getting rclone stat/size. Path: {remote}:{listener.link}. Stderr: {err}"
                 await listener.on_download_error(msg)
             return
         try:
@@ -225,7 +225,7 @@ async def add_rclone_web_selection(listener, path):
     if stat_result[2] != 0:
         if stat_result[2] != -9:
             await listener.on_download_error(
-                f"Rclone stat failed. Stderr: {stat_result[1][:3000]}"
+                f"Rclone stat failed. Stderr: {stat_result[1]}"
             )
         return
     try:
@@ -253,7 +253,7 @@ async def add_rclone_web_selection(listener, path):
     if list_result[2] != 0:
         if list_result[2] != -9:
             await listener.on_download_error(
-                f"Rclone listing failed. Stderr: {list_result[1][:3000]}"
+                f"Rclone listing failed. Stderr: {list_result[1]}"
             )
         return
     try:

@@ -88,6 +88,7 @@ async def _stop_duplicate(tor):
             return
         if task.listener.stop_duplicate:
             task.listener.name = name
+            task.listener.size = tor.size
             msg, button = await stop_duplicate_check(task.listener)
             if msg:
                 await _on_download_error(msg, tor, button)

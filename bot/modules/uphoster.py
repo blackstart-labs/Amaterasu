@@ -314,7 +314,9 @@ class Uphoster(TaskListener):
         if is_telegram_link(self.link):
             direct_media_reply = False
             try:
-                reply_to, session = await get_tg_link_message(self.link)
+                reply_to, session = await get_tg_link_message(
+                    self.link, self.user_id
+                )
             except Exception as e:
                 await send_message(self.message, f"ERROR: {e}")
                 await self.remove_from_same_dir()

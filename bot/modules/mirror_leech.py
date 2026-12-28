@@ -3,6 +3,7 @@ from asyncio import sleep
 from base64 import b64encode
 from os import path as ospath
 from re import match as re_match
+from secrets import token_hex
 
 from aiofiles import open as aiopen
 from aiofiles.os import path as aiopath, remove
@@ -10,7 +11,7 @@ from yt_dlp import YoutubeDL
 
 from bot.core.config_manager import Config
 
-from .. import DOWNLOAD_DIR, LOGGER, bot_loop, task_dict_lock
+from .. import DOWNLOAD_DIR, LOGGER, bot_loop, task_dict, task_dict_lock
 from ..helper.ext_utils.bot_utils import (
     COMMAND_USAGE,
     arg_parser,
@@ -21,7 +22,7 @@ from ..helper.ext_utils.bot_utils import (
 )
 from ..helper.ext_utils.exceptions import DirectDownloadLinkException
 from ..helper.ext_utils.links_utils import (
-    get_magnet_from_torrent,
+    get_magnet_from_url,
     is_gdrive_id,
     is_gdrive_link,
     is_magnet,
@@ -36,12 +37,14 @@ from ..helper.ext_utils.multi_leech_utils import (
     MultiLeechSummary,
     should_collect_multi_leech,
 )
+from ..helper.ext_utils.task_guard import is_sudo_user, safe_ytdlp_options
 from ..helper.ext_utils.task_manager import pre_task_check
 from ..helper.listeners.task_listener import TaskListener
 from ..helper.mirror_leech_utils.download_utils.alldebrid_resolver import (
     alldebrid_resolve,
     alldebrid_resolve_magnet,
     alldebrid_resolve_torrent,
+    delete_magnet,
 )
 from ..helper.mirror_leech_utils.download_utils.aria2_download import (
     add_aria2_download,
@@ -73,12 +76,14 @@ from ..helper.mirror_leech_utils.download_utils.terabox_download import (
     add_terabox_download,
 )
 from ..helper.mirror_leech_utils.download_utils.yt_dlp_download import YoutubeDLHelper
+from ..helper.mirror_leech_utils.status_utils.alldebrid_status import AllDebridStatus
 from ..helper.telegram_helper.message_utils import (
     auto_delete_message,
     delete_links,
     delete_message,
     get_tg_link_message,
     send_message,
+    send_status_message,
 )
 
 _scheduled_task_starts = set()
@@ -186,7 +191,10 @@ class Mirror(TaskListener):
     ):
         if self.is_cancelled:
             return False
-        opt = self.user_dict.get("YT_DLP_OPTIONS") or Config.YT_DLP_OPTIONS or {}
+        opt = self.user_dict.get("YT_DLP_OPTIONS")
+        if isinstance(opt, dict) and not is_sudo_user(self.user_id):
+            opt, _ = safe_ytdlp_options(opt)
+        opt = opt or Config.YT_DLP_OPTIONS or {}
         if not isinstance(opt, dict):
             opt = {}
         opt = opt.copy()
@@ -367,6 +375,20 @@ class Mirror(TaskListener):
         text = self.message.text.split("\n")
         input_list = text[0].split()
 
+        # Before pre_task_check: Clone runs it too, and two calls trip the
+        # per-user time interval.
+        if "--c2c" in input_list and "--merge" not in input_list:
+            from .clone import Clone
+
+            await Clone(
+                self.client,
+                self.message,
+                bulk=self.bulk,
+                multi_tag=self.multi_tag,
+                options=self.options,
+            ).new_event()
+            return
+
         check_msg, check_button = await pre_task_check(self.message)
         if check_msg:
             await self.on_multi_leech_task_error(check_msg, abort_remaining=True)
@@ -544,6 +566,8 @@ class Mirror(TaskListener):
 
             if not await seedr_guard(self.message, self.user_id):
                 return
+            # -seedr wins over the engine of /qbleech, /jdleech and similar.
+            self.is_qbit = self.is_jd = self.is_nzb = False
         # Phase 3.2 — parallel multi-source download. Parse the --multi
         # flag value (space-separated URLs) into a list. The first URL
         # is the primary (listener.link); the rest are additional mirrors
@@ -555,8 +579,6 @@ class Mirror(TaskListener):
                 self.link = self.multi_urls[0]
         # Phase 4.1 — sequential torrent streaming flag
         self.is_stream = args.get("--stream", False)
-        # Phase 4.3 — cloud-to-cloud transfer flag
-        self.is_c2c = args.get("--c2c", False)
         self.metadata_dict = self.default_metadata_dict.copy()
         self.audio_metadata_dict = self.audio_metadata_dict.copy()
         self.video_metadata_dict = self.video_metadata_dict.copy()
@@ -693,7 +715,9 @@ class Mirror(TaskListener):
         if is_telegram_link(self.link):
             direct_media_reply = False
             try:
-                reply_to, session = await get_tg_link_message(self.link)
+                reply_to, session = await get_tg_link_message(
+                    self.link, self.user_id
+                )
             except Exception as e:
                 await self.on_multi_leech_task_error(e)
                 await send_message(self.message, f"ERROR: {e}")
@@ -788,7 +812,7 @@ class Mirror(TaskListener):
         try:
             await self.before_start(
                 auto_drive_category=not (
-                    self.is_uphoster or self.is_c2c or self.multi > 1 or self.multi_tag
+                    self.is_uphoster or self.multi > 1 or self.multi_tag
                 )
             )
         except Exception as e:
@@ -815,12 +839,10 @@ class Mirror(TaskListener):
                 (self.sample_video, "sample video (-sv)"),
                 (self.convert_audio, "audio conversion (-ca)"),
                 (self.convert_video, "video conversion (-cv)"),
-                (self.name_swap, "name substitution (-ns)"),
                 (args["-meta"], "metadata processing (-meta)"),
                 (self.folder_name, "same-directory grouping (-m)"),
                 (self.is_encode, "encoding (-en)"),
                 (self.is_merge, "merging (--merge)"),
-                (self.is_c2c, "cloud-to-cloud (--c2c)"),
                 (self.is_alldebrid, "AllDebrid (-ad)"),
                 (self.is_seedr, "Seedr (-seedr)"),
             ):
@@ -829,10 +851,9 @@ class Mirror(TaskListener):
             if self.up_dest in ("mega", "mega:"):
                 unsupported.append("Mega upload destination")
             if unsupported:
-                await send_message(
-                    self.message,
-                    "Staged torrents cannot safely use: " + ", ".join(unsupported),
-                )
+                error = "Staged torrents cannot safely use: " + ", ".join(unsupported)
+                await self.on_multi_leech_task_error(error)
+                await send_message(self.message, error)
                 await self.remove_from_same_dir()
                 await delete_links(self.message)
                 return
@@ -849,11 +870,19 @@ class Mirror(TaskListener):
         if self.is_alldebrid and (
             is_magnet(self.link) or self.link.endswith(".torrent")
         ):
+            status = AllDebridStatus(self, token_hex(5))
+            async with task_dict_lock:
+                task_dict[self.mid] = status
+            if self.multi <= 1:
+                await send_status_message(self.message)
             try:
+                if is_url(self.link) and not is_magnet(self.link):
+                    self.link = await get_magnet_from_url(self.link)
                 if is_magnet(self.link):
                     LOGGER.info("AllDebrid magnet route")
                     resolved = await alldebrid_resolve_magnet(
                         self.link,
+                        progress_callback=status.update_info,
                         is_cancelled=lambda: self.is_cancelled,
                     )
                 else:
@@ -863,17 +892,19 @@ class Mirror(TaskListener):
                     resolved = await alldebrid_resolve_torrent(
                         torrent_bytes,
                         ospath.basename(self.link),
+                        progress_callback=status.update_info,
                         is_cancelled=lambda: self.is_cancelled,
                     )
-            except DirectDownloadLinkException as e:
-                e = str(e)
-                LOGGER.info(e)
-                if e.startswith("ERROR:"):
-                    await self._abort_start(e)
-                    return
-                resolved = None
+                    await remove(self.link)
             except Exception as e:
-                await self._abort_start(e)
+                LOGGER.error(f"AllDebrid: {e}")
+                if not self.is_cancelled:
+                    await self.on_download_error(str(e))
+                await delete_links(self.message)
+                return
+            if self.is_cancelled:
+                await delete_magnet(resolved["magnet_id"])
+                await delete_links(self.message)
                 return
             if isinstance(resolved, dict):
                 self._alldebrid_magnet_id = resolved.get("magnet_id", 0)
@@ -907,21 +938,6 @@ class Mirror(TaskListener):
             except Exception as e:
                 await self._abort_start(e)
                 return
-
-        if (
-            self.is_seedr
-            and file_ is not None
-            and (getattr(file_, "file_name", "") or "").endswith(".torrent")
-        ):
-            tor_path = await self.client.download_media(file_)
-            try:
-                self.link = get_magnet_from_torrent(tor_path)
-                file_ = None
-            except Exception as e:
-                LOGGER.error(f"Failed to parse telegram torrent file for Seedr: {e}")
-            finally:
-                if ospath.exists(tor_path):
-                    await remove(tor_path)
 
         # Phase 3.3 — Smart engine selection is already handled by the
         # existing URL pattern checks below (is_magnet, is_rclone_path,
@@ -1074,27 +1090,6 @@ class Mirror(TaskListener):
             await add_terabox_account_download(self, f"{path}/")
         elif is_terabox_link(self.link):
             await add_terabox_download(self, f"{path}/")
-        elif getattr(self, "is_c2c", False):
-            # Phase 4.3 — cloud-to-cloud transfer. Both source and dest
-            # are rclone remotes — no local download. The link is the
-            # source; the upload destination (self.up_dest) is the dest.
-            from ..helper.mirror_leech_utils.rclone_utils.transfer import (
-                RcloneTransferHelper,
-            )
-            # If up_dest is not set, we need a destination. For c2c, the
-            # command format is: /mirror --c2c source_remote:path dest_remote:path
-            # The link is the source; the second arg is in -up.
-            if not self.up_dest:
-                await send_message(
-                    self.message,
-                    "Cloud-to-cloud transfer requires a destination. "
-                    "Use: /mirror --c2c source_remote:path -up dest_remote:path",
-                )
-                await self.remove_from_same_dir()
-                await delete_links(self.message)
-                return
-            rc_helper = RcloneTransferHelper(self)
-            await rc_helper.c2c_transfer(self.link, self.up_dest)
         else:
             await self._add_aria2_download_with_fallback(
                 path, headers, ratio, seed_time

@@ -14,6 +14,7 @@ from ....core.config_manager import Config, BinConfig
 from ...ext_utils.bot_utils import cmd_exec, update_user_ldata, new_task
 from ...ext_utils.db_handler import database
 from ...ext_utils.status_utils import get_readable_file_size, get_readable_time
+from ...ext_utils.task_guard import check_rclone_config_file, is_sudo_user
 from ...telegram_helper.button_build import ButtonMaker
 from ...telegram_helper.message_utils import (
     send_message,
@@ -309,7 +310,7 @@ class RcloneList:
             LOGGER.error(
                 f"While rclone listing. Path: {self.remote}{self.path}. Stderr: {err}"
             )
-            self.remote = err[:4000]
+            self.remote = err
             self.path = ""
             self.event.set()
 
@@ -382,6 +383,8 @@ class RcloneList:
             if not self._rc_owner and not self._rc_user:
                 self.event.set()
                 return "Rclone Config not Exists!"
+            if self._rc_user and not is_sudo_user(self.listener.user_id):
+                await check_rclone_config_file(self.user_rcc_path)
             await self.list_config()
         else:
             self.config_path = config_path

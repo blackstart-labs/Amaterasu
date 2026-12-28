@@ -87,6 +87,7 @@ def test_every_web_page_mounts_a_shared_design_system_page(template_name):
         loader=FileSystemLoader(ROOT / "web/templates"), autoescape=select_autoescape(),
     )
     context = {**_web_branding_context(), "app_version": "v-test", "error": "",
+               "has_5fish": False,
                "ui_assets": {"js": "/static/dist/main-test.js",
                              "css": ["/static/dist/assets/main-test.css"]}}
     rendered = environment.get_template(template_name).render(**context)
@@ -356,7 +357,7 @@ def test_main_status_has_filetolink_navigation_and_auto_refresh():
     assert 'status_dict[key]["view"] = "filetolink"' in status_source
     assert "if not has_status:" in status_source
     assert 'get("view", "tasks") == "filetolink"' in message_utils_source
-    assert "page_no=status_dict[sid].get(\"filetolink_page\", 1)" in message_utils_source
+    assert "page_no=entry.get(\"filetolink_page\", 1)" in message_utils_source
     assert "get_idle_status_message(sid)" in message_utils_source
 
 
@@ -1065,7 +1066,7 @@ async def test_send_message_bounds_persistent_length_failures(monkeypatch):
 
     result = await send_message(123, "x" * 5000)
 
-    assert bot.send_message.await_count == 3
+    assert bot.send_message.await_count == 2
     assert "MESSAGE_TOO_LONG" in result
 
 
@@ -1212,6 +1213,20 @@ async def test_rendered_task_card_preserves_fields_and_metrics(monkeypatch):
     )
 
     raw, _buttons = await status_utils.get_readable_message(123, False)
+
+    # Numbering continues across pages instead of restarting at 01.
+    async def ten_tasks(*_args):
+        return [task] * 10
+
+    with monkeypatch.context() as patch:
+        patch.setattr(status_utils, "get_specific_tasks", ten_tasks)
+        patch.setattr(status_utils.Config, "STATUS_LIMIT", 2)
+        numbers = []
+        for page in range(1, 6):
+            text, _ = await status_utils.get_readable_message(123, False, page)
+            numbers += findall(r"<b>TASK (\d+)</b>", text)
+    assert numbers == [f"{n:02d}" for n in range(1, 11)]
+
     inline_ui = _load_inline_ui()
     styled = inline_ui.style_inline_text(raw, has_buttons=True)
 

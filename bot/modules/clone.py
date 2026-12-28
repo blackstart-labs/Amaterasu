@@ -1,4 +1,5 @@
 from asyncio import gather
+from html import escape
 from json import loads
 from secrets import token_hex
 
@@ -27,6 +28,7 @@ from ..helper.ext_utils.links_utils import (
     is_terabox_link,
 )
 from ..helper.ext_utils.task_manager import (
+    check_blacklisted_keywords,
     check_running_tasks,
     pre_task_check,
     start_from_queued,
@@ -53,6 +55,7 @@ from ..helper.mirror_leech_utils.telegram_utils.clone import (
     TelegramClone,
     UnitStream,
     clone_limit,
+    reachable_dests,
 )
 from ..core.tg_client import TgClient
 from ..helper.ext_utils.session_vault import UserSession
@@ -126,6 +129,7 @@ class Clone(TaskListener):
             "-fwd": False,
             "-ssd": False,
             "-dup": False,
+            "--c2c": False,  # /mirror --c2c lands here; cloning is already cloud to cloud
         }
 
         arg_parser(input_list[1:], args)
@@ -213,29 +217,49 @@ class Clone(TaskListener):
         finally:
             await self.remove_processing()
 
-    async def _proceed_tg_clone(self):
-        if UserSession.exists(self.user_id):
-            try:
-                await UserSession.unlock(self.user_id)
-            except TgLinkException as e:
-                await send_message(self.message, f"ERROR: {e}")
-                return
-            except PromptUnreachable as e:
-                await send_message(self.message, f"ERROR: {e}", _pm_button())
-                return
-            async with UserSession.borrow(self.user_id) as mine:
-                await self._relay_from(mine)
-            return
-        await self._relay_from(None)
-
-    async def _relay_from(self, mine):
-        try:
-            source, _session, client = await TgSource.open(
-                self.link, clone_limit(), extra=mine
+    async def _is_blacklisted(self):
+        is_bl, bl_kw = await check_blacklisted_keywords(self, self.name)
+        if is_bl:
+            await send_message(
+                self.message,
+                f"Task cancelled! Name contains blacklisted keyword: {escape(bl_kw)}",
             )
+        return is_bl
+
+    async def _proceed_tg_clone(self):
+        try:
+            source = TgSource.parse(self.link, clone_limit())
+            has_session = UserSession.exists(self.user_id)
+            try:
+                client = await TgSource.open(
+                    source,
+                    TgClient.bot,
+                    None if has_session else TgClient.user,
+                    user_id=self.user_id,
+                )
+            except TgLinkException:
+                if not has_session:
+                    raise
+            else:
+                await self._relay_from(source, client)
+                return
+            # Only a chat the bot cannot read is worth asking the passphrase for.
+            await UserSession.unlock(self.user_id)
+            async with UserSession.borrow(self.user_id) as mine:
+                client = await TgSource.open(
+                    source, mine, TgClient.user, user_id=self.user_id
+                )
+                await self._relay_from(source, client)
         except TgLinkException as e:
-            await send_message(self.message, f"ERROR: {e}")
-            return
+            await send_message(self.message, f"ERROR: {escape(str(e))}")
+        except PromptUnreachable as e:
+            await send_message(self.message, f"ERROR: {e}", _pm_button())
+
+    async def _relay_from(self, source, client):
+        dests, dead = await reachable_dests(client, self.clone_dests, self.user_id)
+        if not dests:
+            reasons = "; ".join(f"{chat}: {reason}" for chat, reason in dead)
+            raise TgLinkException(f"No clone destination can be used. {reasons}")
         self.clone_source = source
         asked = source.count
         if not self.name:
@@ -252,8 +276,15 @@ class Clone(TaskListener):
 
         gid = token_hex(5)
         worker = TelegramClone(
-            self, client, stream, self.clone_dests, asked, self.clone_forward
+            self,
+            client,
+            stream,
+            dests,
+            asked,
+            self.clone_forward,
+            source.start_id,
         )
+        worker.dead_dests = dead
         add_to_queue, event = await check_running_tasks(self, "up")
         await start_from_queued()
         if add_to_queue:
@@ -276,12 +307,14 @@ class Clone(TaskListener):
 
         LOGGER.info(
             f"Clone Started: {self.name} - up to {asked} messages "
-            f"to {len(self.clone_dests)} chats"
+            f"to {len(dests)} chats"
         )
         try:
             await worker.relay()
         except Exception as err:
             LOGGER.error(f"clone relay failed: {err}")
+            if self.is_cancelled:
+                return
             await self.on_upload_error(f"Clone failed: {err}")
             return
         if self.is_cancelled:
@@ -291,16 +324,20 @@ class Clone(TaskListener):
                 "No messages matched the filters, nothing to clone."
             )
             return
+        if not worker.copied and not worker.restricted:
+            await self.on_upload_error(f"Nothing was copied. {worker.problem}")
+            return
         self.clone_stats = {
             "copied": worker.copied,
             "asked": asked,
-            "dests": len(self.clone_dests),
-            "dropped": stream.dropped + max(0, asked - raw.fetched),
+            "dests": worker.live_dests,
+            "dropped": stream.dropped
+            + (max(0, asked - raw.fetched) if worker.finished else 0),
             "restricted": worker.restricted,
             "failed": worker.failures,
             "dead": worker.dead_dests,
             "link": self.link,
-            "floods": worker.floods,
+            "stopped": worker.stopped,
         }
         await self.on_upload_complete(
             worker.first_link, worker.copied, len(worker._dests), "Telegram"
@@ -326,6 +363,8 @@ class Clone(TaskListener):
             )
             if mime_type is None:
                 await send_message(self.message, self.name)
+                return
+            if await self._is_blacklisted():
                 return
             msg, button = await stop_duplicate_check(self)
             if msg:
@@ -395,7 +434,7 @@ class Clone(TaskListener):
                 res = await cmd_exec(cmd)
                 if res[2] != 0:
                     if res[2] != -9:
-                        msg = f"Error: While getting rclone stat. Path: {remote}:{src_path}. Stderr: {res[1][:4000]}"
+                        msg = f"Error: While getting rclone stat. Path: {remote}:{src_path}. Stderr: {res[1]}"
                         await send_message(self.message, msg)
                     return
                 rstat = loads(res[0])
@@ -410,6 +449,8 @@ class Clone(TaskListener):
                     if not self.name:
                         self.name = src_path.rsplit("/", 1)[-1]
                     mime_type = rstat["MimeType"]
+            if await self._is_blacklisted():
+                return
 
             await self.on_download_start()
 
@@ -476,7 +517,7 @@ class Clone(TaskListener):
                 folders = None
                 self.size = 0
                 error = res1[1] or res2[1] or res3[1]
-                msg = f"Error: While getting rclone stat. Path: {destination}. Stderr: {error[:4000]}"
+                msg = f"Error: While getting rclone stat. Path: {destination}. Stderr: {error}"
                 await self.on_upload_error(msg)
             else:
                 files = len(res1[0].split("\n"))

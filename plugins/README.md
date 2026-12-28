@@ -7,8 +7,9 @@ restarting the bot.
 
 > Plugin code runs inside the bot process with full access to its tokens,
 > database and host. There is no sandbox. Only install plugins you trust.
-> Enabling, disabling and removing is **owner-only**. Sudo users can browse and
-> install, but not change what is already there.
+> Enabling, disabling, updating and removing is **owner-only**. Sudo users can
+> browse and install, but not change what is already there or install Python
+> packages.
 
 ---
 
@@ -62,7 +63,7 @@ async def hello_command(_, message):
     await send_message(message, "<b>Hello!</b>")
 ```
 
-Open `/plugins → Installed`, or restart. `/hello` now works, and it shows up in
+Press **Rescan** in `/plugins → Installed`, or restart. `/hello` now works, and it shows up in
 `/help` on its own.
 
 ---
@@ -121,7 +122,7 @@ accepted as aliases: `main_file` → `entry`, `min_wzml_version` →
 | --- | --- | --- |
 | `name` | **required** | The command, without the slash. |
 | `handler` | `<name>_command` | A module-level `async def` in the entry file. |
-| `description` | `""` | Shown in `/help`. |
+| `description` | `""` | Shown in `/help` and the Telegram command menu. Falls back to the plugin's own. |
 | `usage` | `""` | Shown on the plugin's page. |
 | `aliases` | `[]` | Extra names for the same handler. |
 | `access` | `authorized` | `authorized`, `sudo`, `owner`, or `authorized_uset`. |
@@ -382,16 +383,23 @@ Every action and exactly what it touches:
 | **enable** | attached | reused | kept | `enabled: true` |
 | **disable** | detached | **kept** | kept | `enabled: false` |
 | **rescan** | attached for anything new | imported | kept | seeded if new |
+| **reload** | rebuilt | re-imported | kept | kept |
 | **update** | rebuilt | re-imported | replaced | version bumped |
 | **uninstall** | detached | purged | **deleted** | **deleted** |
+
+Plugins that ship with the bot are the exception to **uninstall**: their files
+stay, since deleting them would block auto-update, and they are kept unloaded
+until you press Enable. Their settings are removed.
+
+Updating or reloading keeps a disabled plugin disabled.
 
 **Disable is cheap and reversible** — the code stays in memory, only the handlers
 come off, so `/yourcommand` stops answering instantly and re-enabling is
 immediate. Both the enabled and disabled choices persist across restarts.
 
-Every installed plugin has an **Update** button. If it came from GitHub, the
-marketplace or a URL it re-fetches that source; a bundled or hand-copied one
-re-fetches from your upstream repo and branch, picking the folder by name.
+Every loaded plugin has an **Update** button. It installs the marketplace entry
+when there is one, or re-fetches the GitHub repository or URL the plugin came
+from; a bundled or hand-copied one that is in no index re-fetches from your upstream repo and branch, picking the folder by name.
 
 Plugins are loaded at boot. **Rescan** picks up a folder you dropped in while the
 bot was running, and reports how many it found and how many were newly loaded.
@@ -439,7 +447,7 @@ resolve before anyone can open `/plugins`.
 
 ## Installing and publishing
 
-Three routes, all owner-only, all from `/plugins → Install`:
+Three routes, open to the owner and sudo users:
 
 **Upload** — send a `.zip` of the folder. Both shapes work:
 
@@ -450,7 +458,8 @@ hello.zip                       hello.zip
                                     hello.py
 ```
 
-**GitHub** — send `owner/repo`, `owner/repo@branch`, or a full GitHub URL. The
+**GitHub** — send `owner/repo` for the default branch, `owner/repo@branch` (a tag
+or commit works too), or a full GitHub URL. The
 bot finds **every** plugin folder in the archive, not just the first, and shows
 them as a list: green means it is not installed yet, blue means you already have
 it and pressing it just says "Already Added". Pick one and it installs; the
@@ -525,7 +534,7 @@ the log and in `/plugins`:
 - `on_load` returns `False` or raises.
 
 For archives, additionally: path traversal, absolute paths, symlinks, more than
-512 entries, more than 16 MB compressed or 48 MB unpacked.
+8192 entries, more than 16 MB compressed or 48 MB unpacked.
 
 A manifest naming a handler that does not exist is **not** fatal — the plugin
 loads, that one command is skipped, and the log names the missing function.
@@ -562,3 +571,7 @@ presses Enable.
 
 Disable or uninstall any of them from `/plugins`; the choice is stored per bot
 and survives a restart.
+
+Plugins you install yourself live in the `plugins/` folder. If your host rebuilds
+the container without keeping that folder, the log names the missing ones at boot;
+install them again and their settings come back.

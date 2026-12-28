@@ -8,11 +8,13 @@ from ..telegram_helper.prompt import STOP, ask_in_pm
 from .bot_utils import update_user_ldata
 from .db_handler import database
 from .exceptions import TgLinkException
-from .session_crypt import BadPassphrase, SessionCrypt
+from .session_crypt import BadPassphrase, SessionCrypt, SessionCryptError
 
 
-class SessionLocked(Exception):
-    pass
+class SessionLocked(TgLinkException):
+    def __init__(self, user_id):
+        super().__init__("Your session is locked, run the command again to unlock it")
+        self.user_id = user_id
 
 
 class VaultEntry:
@@ -191,6 +193,8 @@ class UserSession:
             raise TgLinkException(
                 "Wrong passphrase, or the stored session was modified"
             ) from None
+        except SessionCryptError as err:
+            raise TgLinkException(str(err)) from None
         vault.put(user_id, key, SessionCrypt.salt_of(record))
         if SessionCrypt.needs_reseal(record):
             fresh, fresh_key = await SessionCrypt.seal(answer, user_id, plain)
@@ -217,7 +221,12 @@ class UserSession:
         key = vault.get(user_id)
         if record is None or key is None:
             raise SessionLocked(user_id)
-        return SessionCrypt.open_with(key, user_id, record)
+        try:
+            return SessionCrypt.open_with(key, user_id, record)
+        except BadPassphrase:
+            # The record was replaced after this key was derived.
+            vault.purge(user_id)
+            raise SessionLocked(user_id) from None
 
     @classmethod
     def borrow(cls, user_id):

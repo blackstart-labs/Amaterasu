@@ -1,5 +1,6 @@
 from asyncio import sleep
 
+from pyrogram.enums import ChatType
 from pyrogram.errors import ChatForwardsRestricted, FloodWait, SlowmodeWait
 
 from ... import LOGGER
@@ -9,6 +10,7 @@ try:
 except ImportError:
     FloodPremiumWait = FloodWait
 
+FLOOD_ERRORS = (FloodWait, FloodPremiumWait, SlowmodeWait)
 WAIT_SLICE = 2
 FORWARD_BATCH = 100
 
@@ -27,7 +29,7 @@ async def call_with_flood_retry(
     while True:
         try:
             return await method(*args, **kwargs)
-        except (FloodWait, FloodPremiumWait, SlowmodeWait) as f:
+        except FLOOD_ERRORS as f:
             if _on_flood is not None:
                 _on_flood(f.value)
             if _max_wait and f.value > _max_wait:
@@ -81,10 +83,13 @@ class TgCopier:
                 chat_id=chat_id,
                 from_chat_id=message.chat.id,
                 message_id=message.id,
-                message_thread_id=thread_id,
+                # None makes WZGram reuse a video's source topic id.
+                message_thread_id=thread_id or 0,
                 disable_notification=True,
             )
-        return sent[0] if isinstance(sent, list) and sent else sent
+        if not sent:
+            raise ValueError("Telegram cannot copy this message type")
+        return sent[0] if isinstance(sent, list) else sent
 
     async def group(self, chat_id, messages, thread_id=None):
         if self.forward:
@@ -126,7 +131,7 @@ def message_link(message):
     if message is None:
         return ""
     chat = getattr(message, "chat", None)
-    if chat is None:
+    if chat is None or getattr(chat, "type", None) in (ChatType.PRIVATE, ChatType.BOT):
         return ""
     username = getattr(chat, "username", None)
     if username:

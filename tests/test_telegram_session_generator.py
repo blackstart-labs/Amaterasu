@@ -57,22 +57,16 @@ def test_session_input_validation_rejects_unsafe_values(function, value):
         function(value)
 
 
-def test_session_command_replaces_exportsession_and_is_authorized():
+def test_session_command_replaces_exportsession_and_is_private_chat_only():
     commands = (ROOT / "bot/helper/telegram_helper/bot_commands.py").read_text(
         encoding="utf-8"
     )
     module_source = (ROOT / "bot/modules/gen_pyro_sess.py").read_text(
         encoding="utf-8"
     )
-    handler_source = (ROOT / "bot/core/handlers.py").read_text(encoding="utf-8")
-    command_handler = handler_source.split(
-        "filters=command(BotCommands.GenPyroSessCommand", 1
-    )[1].split(")", 2)[1]
 
     assert '"GenPyroSess": "sessiongen"' in commands
     assert "exportsession" not in commands
-    assert "CustomFilters.authorized" in command_handler
-    assert "CustomFilters.sudo" not in command_handler
     assert "ChatType.PRIVATE" in module_source
 
 

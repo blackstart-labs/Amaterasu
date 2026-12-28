@@ -296,6 +296,22 @@ Each user can get status for their tasks by using: /{BotCommands.StatusCommand[3
     return msg, buttons.build_menu(h_cols=2)
 
 
+def _status_pages(tasks, limit):
+    """Pages of at most ``limit`` tasks whose text fits one 4096-character message."""
+    pages, room = [[]], 0
+    for task in tasks:
+        subname = getattr(task.listener, "subname", "") or ""
+        # A card without its names is at most about 450 characters.
+        size = 450 + len(str(task.name())) + len(str(subname))
+        if pages[-1] and (len(pages[-1]) >= limit or size > room):
+            pages.append([])
+        if not pages[-1]:
+            room = 3600  # the rest is for the system metrics
+        pages[-1].append(task)
+        room -= size
+    return pages
+
+
 async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=1):
     msg = ""
     button = None
@@ -304,20 +320,19 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
 
     STATUS_LIMIT = Config.STATUS_LIMIT if Config.STATUS_LIMIT > 0 else 10
     tasks_no = len(tasks)
-    pages = (max(tasks_no, 1) + STATUS_LIMIT - 1) // STATUS_LIMIT
+    task_pages = _status_pages(tasks, STATUS_LIMIT)
+    pages = len(task_pages)
     if page_no > pages:
         page_no = (page_no - 1) % pages + 1
         status_dict[sid]["page_no"] = page_no
     elif page_no < 1:
         page_no = pages - (abs(page_no) % pages)
         status_dict[sid]["page_no"] = page_no
-    start_position = (page_no - 1) * STATUS_LIMIT
 
     msg = "<b>✦ ACTIVE TASKS</b>\n\n"
 
-    for index, task in enumerate(
-        tasks[start_position : STATUS_LIMIT + start_position], start=1
-    ):
+    first_number = sum(map(len, task_pages[: page_no - 1])) + 1
+    for index, task in enumerate(task_pages[page_no - 1], start=first_number):
         if status != "All":
             tstatus = status
         elif iscoroutinefunction(task.status):
@@ -456,7 +471,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
     )
     # Owner/sudo only; the link is delivered privately (bot/modules/live_logs.py).
     buttons.data_button("◉ LIVE LOGS", f"status {sid} logs", position="header")
-    if len(tasks) > STATUS_LIMIT:
+    if pages > 1:
         buttons.data_button("❮ PREV", f"status {sid} pre", position="f_body")
         buttons.data_button(
             f"{page_no:02d} / {pages:02d}",
@@ -474,7 +489,7 @@ async def get_readable_message(sid, is_user, page_no=1, status="All", page_step=
     button = buttons.build_menu(2, h_cols=2, fb_cols=3)
 
     metrics = []
-    if len(tasks) > STATUS_LIMIT:
+    if pages > 1:
         metrics.append(f"{'Tasks':<9}: {tasks_no}")
         metrics.append(f"{'Page':<9}: {page_no} / {pages}")
         metrics.append(f"{'Step':<9}: {page_step}")

@@ -1,15 +1,19 @@
-from asyncio import Event, TimeoutError as AsyncTimeout, wait_for
+from asyncio import get_running_loop, TimeoutError as AsyncTimeout, wait_for
 
+from pyrogram import StopPropagation
 from pyrogram.filters import create, private, text, user
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import Message
 
 from ...core.tg_client import TgClient
 from .button_build import ButtonMaker
-from .message_utils import delete_message, edit_message, send_message
+from .message_utils import delete_message, send_message
 
 STOP = "wzprompt_stop"
 TIMEOUT = 120
+# Ahead of the /usetting input handler (-1), which would store the secret.
+GROUP = -2
+_waiting = {}
 
 
 class PromptUnreachable(Exception):
@@ -20,7 +24,6 @@ class PmPrompt:
     def __init__(self, user_id, timeout=TIMEOUT):
         self.user_id = user_id
         self.timeout = timeout
-        self.message = None
 
     @staticmethod
     def _stop_filter(user_id):
@@ -38,46 +41,58 @@ class PmPrompt:
         return btns.build_menu(1)
 
     async def _await_reply(self):
-        event = Event()
-        box = [None]
+        # One prompt per user: an older one would swallow this one's answer.
+        older = _waiting.get(self.user_id)
+        if older is not None and not older.done():
+            older.set_result(STOP)
+        answer = _waiting[self.user_id] = get_running_loop().create_future()
+
+        async def is_open(_, __, ___):
+            return not answer.done()
 
         async def on_text(_, message):
+            if not answer.done():
+                answer.set_result(message.text or "")
             await delete_message(message)
-            box[0] = message.text or ""
-            event.set()
+            raise StopPropagation
 
         async def on_stop(_, query):
+            if not answer.done():
+                answer.set_result(STOP)
             await query.answer()
-            box[0] = STOP
-            event.set()
+            raise StopPropagation
 
+        still_open = create(is_open)
         h1 = TgClient.bot.add_handler(
-            MessageHandler(on_text, filters=user(self.user_id) & text & private),
-            group=-1,
+            MessageHandler(
+                on_text, filters=user(self.user_id) & text & private & still_open
+            ),
+            group=GROUP,
         )
         h2 = TgClient.bot.add_handler(
-            CallbackQueryHandler(on_stop, filters=self._stop_filter(self.user_id)),
-            group=-1,
+            CallbackQueryHandler(
+                on_stop, filters=self._stop_filter(self.user_id) & still_open
+            ),
+            group=GROUP,
         )
         try:
-            await wait_for(event.wait(), self.timeout)
+            return await wait_for(answer, self.timeout)
         except AsyncTimeout:
-            box[0] = None
+            return None
         finally:
+            if _waiting.get(self.user_id) is answer:
+                del _waiting[self.user_id]
             TgClient.bot.remove_handler(*h1)
             TgClient.bot.remove_handler(*h2)
-        return box[0]
 
     async def ask(self, body, extra=None):
         sent = await send_message(self.user_id, body, self._buttons(extra))
         if not isinstance(sent, Message):
             raise PromptUnreachable("Start the bot in private chat first")
-        self.message = sent
-        return await self._await_reply()
-
-    async def close(self, body):
-        if self.message is not None:
-            await edit_message(self.message, body)
+        try:
+            return await self._await_reply()
+        finally:
+            await delete_message(sent)
 
 
 async def ask_in_pm(user_id, body, timeout=TIMEOUT, extra=None):

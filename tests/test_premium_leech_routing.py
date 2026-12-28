@@ -98,6 +98,7 @@ def make_task(clients, bot, dump=CHANNEL_ID, bot_trans=False, split_size=0):
     task = SimpleNamespace(
         _prepare_leech_dumps=AsyncMock(),
         _normalize_command_leech_destination=AsyncMock(),
+        _check_user_input=AsyncMock(),
         name_swap="",
         user_dict={},
         rc_flags="",
