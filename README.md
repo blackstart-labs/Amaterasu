@@ -389,7 +389,9 @@ AMATERASU_BASE_IMAGE=amaterasu-base:local docker compose -f docker-compose.dev.y
 ```
 
 The Rust extension is inherited from the base image. Set `USE_RUST_CORE=false` to
-use the Python paths. The Go engine is enabled by default. Set
+use the Python paths. The Go engine is enabled by default and handles Telegram
+uploads, FileToLink streaming and single-bot downloads; multi-helper HyperDL and
+file-host uploads run in Python. Set
 `USE_GO_ENGINE=false` in the Compose environment to disable it. It communicates
 over a private Unix socket. FileToLink keeps its
 public routes and signed links, and falls back before sending any media if the

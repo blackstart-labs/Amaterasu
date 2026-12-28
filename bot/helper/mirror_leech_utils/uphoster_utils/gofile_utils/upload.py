@@ -1,5 +1,4 @@
 from io import BufferedReader
-from json import loads
 from logging import getLogger
 from os import path as ospath
 from os import walk as oswalk
@@ -15,8 +14,9 @@ from tenacity import (
     stop_after_attempt,
     wait_exponential,
 )
-from bot.helper.ext_utils.go_bridge import (
-    cancel_hoster, hoster_receipt, retry_hoster_error, upload_hoster,
+from bot.helper.ext_utils.hoster_utils import (
+    HOSTER_TIMEOUT, cancel_hoster, cancellable_hoster, hoster_receipt,
+    retry_hoster_error,
 )
 
 from bot.core.config_manager import Config
@@ -163,17 +163,9 @@ class GoFileUpload:
         stop=stop_after_attempt(3),
         retry=retry_if_exception(retry_hoster_error),
     )
+    @cancellable_hoster
     async def upload_aiohttp(self, url, file_path, req_file, data):
         filename = ospath.basename(file_path).replace(" ", ".")
-        result = await upload_hoster(
-            "gofile", url, file_path, self, self.__progress_callback,
-            field=req_file, filename=filename, fields=data,
-        )
-        if result is not None:
-            with hoster_receipt(result["code"]):
-                if result["code"] == 200:
-                    return loads(result["text"])
-                raise Exception(f"HTTP {result['code']}: {result['text']}")
         with ProgressFileReader(
             filename=file_path, read_callback=self.__progress_callback
         ) as file:
@@ -186,7 +178,7 @@ class GoFileUpload:
                 filename=filename,
             )
             async with ClientSession() as session:
-                async with session.post(url, data=form) as resp:
+                async with session.post(url, data=form, timeout=HOSTER_TIMEOUT) as resp:
                     with hoster_receipt(resp.status):
                         if resp.status == 200:
                             return await resp.json(content_type=None)

@@ -29,10 +29,11 @@ import (
 
 const (
 	chunkSize = 1024 * 1024
-	// Downloads and streams on one bot each get two connections of four requests.
-	filePoolSize      = 4
+	pieceSize = chunkSize / 8
+	// One bot gets four connections of four requests for downloads and two for streams.
+	filePoolSize      = 6
 	fileConnRequests  = 4
-	requestsPerSource = 8
+	requestsPerSource = 16
 	requestsPerStream = 8
 	maxWorkers        = 32
 	uploadPoolSize    = 32 // parts in flight set the speed to a far data centre; floods shrink it
@@ -346,9 +347,19 @@ func (w *worker) fetch(ctx context.Context, rpc *tg.Client, limit *window, locat
 	// Waiting behind other transfers is not a slow request, so the clock starts here.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	result, err := rpc.UploadGetFile(ctx, &tg.UploadGetFileRequest{Location: location, Offset: offset, Limit: chunkSize})
+	data, err := getFile(ctx, rpc, location, offset, chunkSize)
+	if serverError(err) {
+		data, err = fetchPieces(offset, func(offset int64) ([]byte, error) {
+			return getFile(ctx, rpc, location, offset, pieceSize)
+		})
+	}
+	err = w.recordFlood(err)
+	return data, err
+}
+
+func getFile(ctx context.Context, rpc *tg.Client, location tg.InputFileLocationClass, offset int64, limit int) ([]byte, error) {
+	result, err := rpc.UploadGetFile(ctx, &tg.UploadGetFileRequest{Location: location, Offset: offset, Limit: limit})
 	if err != nil {
-		err = w.recordFlood(err)
 		return nil, err
 	}
 	file, ok := result.(*tg.UploadFile)
@@ -356,6 +367,23 @@ func (w *worker) fetch(ctx context.Context, rpc *tg.Client, limit *window, locat
 		return nil, errors.New("unsupported Telegram download response")
 	}
 	return file.Bytes, nil
+}
+
+// fetchPieces reads one chunk in small requests: Telegram can keep timing out on a
+// whole chunk (-503 Timeout) for every bot.
+func fetchPieces(offset int64, get func(offset int64) ([]byte, error)) ([]byte, error) {
+	data := make([]byte, 0, chunkSize)
+	for len(data) < chunkSize {
+		piece, err := get(offset + int64(len(data)))
+		if err != nil {
+			return nil, err
+		}
+		data = append(data, piece...)
+		if len(piece) < pieceSize {
+			break // end of the file
+		}
+	}
+	return data, nil
 }
 
 // fetchStream retries a chunk in place: media servers often drop connections, and a

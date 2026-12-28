@@ -5,7 +5,6 @@ import (
 	"amaterasu/go-engine/internal/ipc"
 	"amaterasu/go-engine/internal/mtproto"
 	"amaterasu/go-engine/internal/stream206"
-	"amaterasu/go-engine/internal/uphoster"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,7 +91,6 @@ func main() {
 	tasks := ipc.NewTasks(ctx)
 	mux.HandleFunc("POST /v1/tasks/hyperdl", tasks.Submit(e.Download))
 	mux.HandleFunc("POST /v1/tasks/hyperul", tasks.Submit(e.Upload))
-	mux.HandleFunc("POST /v1/tasks/uphoster", tasks.Submit(uphoster.Upload))
 	mux.HandleFunc("GET /v1/tasks/{id}/events", tasks.Events)
 	mux.HandleFunc("DELETE /v1/tasks/{id}", tasks.Cancel)
 	server := http.Server{

@@ -93,6 +93,12 @@ func pause(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// serverError reports a fault inside Telegram (such as -503 Timeout), not in the helper.
+func serverError(err error) bool {
+	rpc, ok := tgerr.As(err)
+	return ok && (rpc.Code >= 500 || rpc.Code <= -500)
+}
+
 // waitCooldown sits out a short flood wait and returns a long one to the caller.
 func (w *worker) waitCooldown(ctx context.Context, longest time.Duration) error {
 	for wait := w.cooldown(); wait != nil; wait = w.cooldown() {
@@ -115,6 +121,9 @@ const (
 	// A helper that fails for this long without one success leaves the download.
 	maxSourceSilence = 20 * time.Second
 )
+
+// Telegram's own faults hit every helper at once, and leaving would discard the whole file.
+var maxServerSilence = 90 * time.Second
 
 // retryDelay resends at once after the first failure: Telegram's media servers drop
 // connections all the time, and waiting after each drop costs more than the transfer.
@@ -337,7 +346,11 @@ func downloadChunks(ctx context.Context, file io.WriterAt, size int64, sources [
 								continue // the next fetch waits for the cooldown
 							}
 							count := failures.Add(1)
-							if permanent(err) || time.Since(time.Unix(0, lastSuccess.Load())) > maxSourceSilence {
+							patience := maxSourceSilence
+							if serverError(err) {
+								patience = maxServerSilence
+							}
+							if permanent(err) || time.Since(time.Unix(0, lastSuccess.Load())) > patience {
 								retire(err)
 								return
 							}

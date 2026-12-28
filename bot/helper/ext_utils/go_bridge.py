@@ -1,6 +1,6 @@
-from asyncio import CancelledError, create_task, gather, sleep, wait_for
+from asyncio import sleep, wait_for
 from base64 import b64decode, b64encode
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, suppress
 from json import loads
 from logging import getLogger
 from os import getenv
@@ -25,10 +25,6 @@ def go_enabled():
     return bool(getenv("AMATERASU_GO_SOCKET")) and getenv(
         "USE_GO_ENGINE", "true"
     ).strip().lower() in {"1", "true", "yes", "on"}
-
-
-class HostUploadUncertain(RuntimeError):
-    pass
 
 
 class GoStreamInterrupted(OSError):
@@ -60,28 +56,6 @@ def record_go_flood(client, seconds):
 async def wait_go_cooldown(client):
     while (delay := getattr(client, "_amaterasu_go_flood_until", 0) - monotonic()) > 0:
         await sleep(delay)
-
-
-def retry_hoster_error(error):
-    return isinstance(error, Exception) and not isinstance(error, HostUploadUncertain)
-
-
-@contextmanager
-def hoster_receipt(status):
-    try:
-        yield
-    except Exception as error:
-        if 200 <= status < 300:
-            raise HostUploadUncertain(
-                f"Hoster accepted the upload (HTTP {status}), but its result could not be confirmed"
-            ) from error
-        raise
-
-
-async def cancel_hoster(uploader):
-    if task := getattr(uploader, "_go_hoster_task", None):
-        task.cancel()
-        await gather(task, return_exceptions=True)
 
 
 def bot_auth(client):
@@ -272,13 +246,13 @@ async def recover_go_range(source, first, start, end, resume, on_failure):
                 yield chunk
 
 
-async def run_task(task, payload, progress, *, nonrepeatable=False):
+async def run_task(task, payload, progress):
     task_id = uuid4().hex
     task_path = f"/v1/tasks/{task_id}"
     accepted = False
-    started, total = monotonic(), 0
+    started, total, processed = monotonic(), 0, 0
     try:
-        async with go_client(3600 if nonrepeatable else 30) as sidecar:
+        async with go_client(30) as sidecar:
             try:
                 async with AsyncExitStack() as connection:
                     response = await connection.enter_async_context(sidecar.stream(
@@ -294,8 +268,7 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                             sidecar.stream("GET", f"{task_path}/events"),
                         )
                     if response.status_code != 200:
-                        if not nonrepeatable or (not accepted and response.status_code in {400, 404}):
-                            return None
+                        return None
                     else:
                         async for line in response.aiter_lines():
                             if not line.startswith("data: "):
@@ -303,8 +276,8 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                             event = loads(line[6:])
                             status = event.get("status")
                             if status == "running":
-                                total = event["total_bytes"]
-                                await progress(event["processed_bytes"], total)
+                                total, processed = event["total_bytes"], event["processed_bytes"]
+                                await progress(processed, total)
                             elif status == "complete":
                                 elapsed = max(monotonic() - started, 0.001)
                                 LOGGER.info(
@@ -319,8 +292,9 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                                 return None
                             elif status == "failed":
                                 LOGGER.warning(
-                                    "Go %s task failed (%s) after %.1fs; using the Python path",
+                                    "Go %s task failed (%s) after %.1fs with %s of %s bytes done; using the Python path",
                                     task, event.get("error", "no reason given"), monotonic() - started,
+                                    processed, total,
                                 )
                                 break
             finally:
@@ -329,14 +303,8 @@ async def run_task(task, payload, progress, *, nonrepeatable=False):
                         await sidecar.delete(task_path, timeout=3)
     except (ConnectError, ConnectTimeout):
         LOGGER.warning("Go engine unreachable for %s task; using the Python path", task)
-        if not accepted or not nonrepeatable:
-            return None
     except (HTTPError, OSError, ValueError, KeyError) as error:
         LOGGER.warning("Go %s task broke (%s); using the Python path", task, type(error).__name__)
-        if nonrepeatable:
-            raise HostUploadUncertain("Go hoster upload outcome is unknown") from None
-    if nonrepeatable:
-        raise HostUploadUncertain("Go hoster upload did not complete")
     return None
 
 
@@ -429,35 +397,3 @@ async def upload_parts(client, filename, progress):
             return InputFile(**fields, md5_checksum=result["md5_checksum"])
         return InputFileBig(**fields)
     return None
-
-
-async def upload_hoster(provider, url, path, uploader, callback, *,
-                        field="", filename="", fields=None, authorization=""):
-    if getenv("USE_GO_ENGINE", "true").strip().lower() not in {"1", "true", "yes", "on"}:
-        return None
-
-    async def report(current, _total):
-        if uploader.listener.is_cancelled:
-            raise CancelledError()
-        callback(current)
-
-    file = Path(path).absolute()
-    if uploader.listener.is_cancelled:
-        raise CancelledError()
-    transfer = create_task(run_task("uphoster", {
-        "provider": provider, "url": url, "path": str(file), "field": field,
-        "filename": filename, "fields": fields, "authorization": authorization,
-    }, report, nonrepeatable=True))
-    uploader._go_hoster_task = transfer
-    try:
-        result = await transfer
-    finally:
-        uploader._go_hoster_task = None
-    if uploader.listener.is_cancelled:
-        raise CancelledError()
-    if result is not None and 200 <= result["code"] < 300:
-        try:
-            callback(file.stat().st_size)
-        except OSError:
-            pass
-    return result

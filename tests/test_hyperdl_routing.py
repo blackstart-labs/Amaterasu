@@ -2982,6 +2982,35 @@ async def test_hyperdl_only_retries_transient_rpc_errors(error_name, retryable):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1024 * 1024, 128 * 1024 * 3, 128 * 1024 * 2 + 5])
+async def test_hyperdl_reads_a_chunk_telegram_refuses_in_pieces(size):
+    from pyrogram import errors, raw
+
+    from bot.helper.ext_utils.hyperdl_utils import HypertgDownload
+
+    chunk, start = 1024 * 1024, 5 * 1024 * 1024
+    content = os.urandom(size)
+
+    async def invoke(query, **_kwargs):
+        if query.limit == chunk:
+            raise errors.InternalServerError()
+        begin = query.offset - start
+        return raw.types.upload.File(
+            type=raw.types.storage.FileUnknown(), mtime=0, bytes=content[begin:begin + query.limit],
+        )
+
+    downloader = object.__new__(HypertgDownload)
+    assert await downloader._do_req(SimpleNamespace(invoke=invoke), SimpleNamespace(), "location", start, chunk) == content
+
+    async def broken(*_args, **_kwargs):
+        raise errors.InternalServerError()
+
+    session = SimpleNamespace(invoke=AsyncMock(side_effect=broken))
+    assert await downloader._do_req(session, SimpleNamespace(), "location", start, chunk) == (None, -2)
+    assert session.invoke.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_hyperdl_end_to_end_request_deadline_cancels_pending_work(monkeypatch):
     from bot.helper.ext_utils import hyperdl_utils
 

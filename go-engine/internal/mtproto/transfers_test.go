@@ -110,6 +110,19 @@ func TestDownloadRepeatsChunksStuckOnOneHelper(t *testing.T) {
 	}
 }
 
+func TestDownloadStopsWhenTelegramKeepsFailing(t *testing.T) {
+	previous := maxServerSilence
+	maxServerSilence = 300 * time.Millisecond
+	defer func() { maxServerSilence = previous }()
+	var released atomic.Int64
+	broken := helper(func(context.Context, int64) ([]byte, error) {
+		return nil, tgerr.New(-503, "Timeout")
+	}, &released)
+	if err := runDownload(t, testPayload(3*chunkSize), broken, broken); err == nil || failureReason(err) != "Timeout" {
+		t.Fatalf("wrong reason: %v", err)
+	}
+}
+
 func TestDownloadReportsWhyEveryHelperFailed(t *testing.T) {
 	var released atomic.Int64
 	flooded := helper(func(context.Context, int64) ([]byte, error) {

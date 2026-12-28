@@ -76,37 +76,40 @@ async def test_go_range_resumes_at_first_missing_byte(monkeypatch, go_bridge):
 
 
 @pytest.mark.asyncio
-async def test_stalled_hoster_task_cancels_without_progress(monkeypatch, go_bridge):
+async def test_stalled_hoster_upload_cancels_without_progress():
+    from bot.helper.ext_utils.hoster_utils import cancel_hoster, cancellable_hoster
+
     started = asyncio.Event()
     closed = asyncio.Event()
 
-    async def stalled(*args, **kwargs):
+    @cancellable_hoster
+    async def upload(_uploader, _path):
         started.set()
         try:
             await asyncio.Future()
         finally:
             closed.set()
 
-    monkeypatch.setenv("USE_GO_ENGINE", "true")
-    monkeypatch.setattr(go_bridge, "run_task", stalled)
     uploader = SimpleNamespace(listener=SimpleNamespace(is_cancelled=False))
-    pending = asyncio.create_task(
-        go_bridge.upload_hoster("pixeldrain", "https://pixeldrain.com/", "unused", uploader, lambda _: None)
-    )
+    pending = asyncio.create_task(upload(uploader, "unused"))
     await asyncio.wait_for(started.wait(), 1)
     uploader.listener.is_cancelled = True
-    await asyncio.wait_for(go_bridge.cancel_hoster(uploader), 1)
+    await asyncio.wait_for(cancel_hoster(uploader), 1)
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert closed.is_set() and uploader._go_hoster_task is None
+    assert closed.is_set() and uploader._hoster_task is None
+    with pytest.raises(asyncio.CancelledError):
+        await upload(uploader, "a retry after the cancel")
 
 
-def test_host_accepted_but_unreadable_receipt_is_not_retried(go_bridge):
-    with pytest.raises(go_bridge.HostUploadUncertain) as error:
-        with go_bridge.hoster_receipt(201):
+def test_host_accepted_but_unreadable_receipt_is_not_retried():
+    from bot.helper.ext_utils import hoster_utils
+
+    with pytest.raises(hoster_utils.HostUploadUncertain) as error:
+        with hoster_utils.hoster_receipt(201):
             raise ValueError("invalid JSON")
-    assert not go_bridge.retry_hoster_error(error.value)
-    assert go_bridge.retry_hoster_error(OSError("rejected"))
+    assert not hoster_utils.retry_hoster_error(error.value)
+    assert hoster_utils.retry_hoster_error(OSError("rejected"))
 
 
 @pytest.mark.asyncio

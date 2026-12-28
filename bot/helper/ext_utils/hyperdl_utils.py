@@ -60,6 +60,7 @@ async def _pick_clients(wl, clients, count):
 class HypertgDownload(HypertgTransfer):
     KB = 1024
     _TELEGRAM_CHUNK = 1024 * KB
+    _PIECE = 128 * KB
     _DEFAULT_PIPELINE = 32
     _MIN_PIPELINE = 4
     _MAX_PIPELINE_MULT = 4
@@ -307,11 +308,23 @@ class HypertgDownload(HypertgTransfer):
             raise
         except RPCError as error:
             LOGGER.warning(
-                "HypertgDL RPC error client=%s dc=%s off=%s attempt=%s: %s",
+                "HypertgDL RPC error client=%s dc=%s off=%s size=%s attempt=%s: %s",
                 getattr(getattr(client, "me", None), "username", "?"), getattr(sess, "dc_id", "?"),
-                off, attempt, error,
+                off, csz, attempt, error,
             )
-            if 500 <= (error.CODE or 0) < 600 and attempt < 3:
+            server_error = 500 <= abs(error.CODE or 0) < 600
+            if server_error and csz > self._PIECE:
+                # Telegram can keep timing out on a whole chunk for every bot; read it in small requests.
+                data = b""
+                while len(data) < csz:
+                    piece = await self._do_req(sess, client, location, off + len(data), self._PIECE, attempt)
+                    if isinstance(piece, tuple):
+                        return piece
+                    data += piece
+                    if len(piece) < self._PIECE:
+                        break
+                return data
+            if server_error and attempt < 3:
                 return None, -2
             raise
 
@@ -944,57 +957,6 @@ class HypertgDownload(HypertgTransfer):
                 "falling back to the standard Telegram downloader"
             )
             return None
-
-        if os.getenv("USE_GO_ENGINE", "true").strip().lower() in {"1", "true", "yes", "on"}:
-            from tempfile import TemporaryDirectory
-
-            from .go_bridge import GoFloodWait, media_request, record_go_flood, run_task
-
-            go_clients = list(fid_map)
-            sources = [
-                media_request(self.clients[idx], fid_map[idx], self.file_size, 0, self.file_size - 1)
-                for idx in go_clients
-            ]
-            if all(sources):
-                async def report(current, _total):
-                    if self._cancel.is_set():
-                        raise StopTransmission()
-                    self._obj._processed_bytes = current
-
-                try:
-                    destination = Path(final).absolute()
-                    with TemporaryDirectory(prefix=".go-download-", dir=destination.parent) as temp:
-                        staged = Path(temp) / "payload"
-                        go_task = create_task(run_task(
-                            "hyperdl", {"path": str(staged), "sources": sources}, report,
-                        ))
-                        self._tasks.append(go_task)
-                        result = await go_task
-                        if self._cancel.is_set():
-                            return None
-                        if result == self.file_size and staged.stat().st_size == result:
-                            staged.replace(destination)
-                            self._obj._processed_bytes = result
-                            return final
-                        if result is not None:
-                            LOGGER.warning(
-                                "Go HyperDL returned %s of %s bytes; using the Python path",
-                                result, self.file_size,
-                            )
-                except (StopTransmission, CancelledError):
-                    return None
-                except GoFloodWait as wait:
-                    if 0 <= wait.source < len(go_clients):
-                        record_go_flood(self.clients[go_clients[wait.source]], wait.seconds)
-                        ready = {
-                            idx: fid for idx, fid in fid_map.items()
-                            if _download_pacer(self.clients[idx]).flood_until <= monotonic()
-                        }
-                        if ready:
-                            fid_map = ready
-                except OSError as error:
-                    LOGGER.warning("Go HyperDL failed (%s); using the Python path", error)
-                self._obj._processed_bytes = 0
 
         active_clients = self._active_clients = list(fid_map)
         self._left_clients = set()

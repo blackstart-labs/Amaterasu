@@ -30,6 +30,7 @@ type fakeTelegram struct {
 	delay     time.Duration
 	dropEvery int64 // close the connection on every nth file request
 	flood     atomic.Bool
+	refuse    int64 // answer -503 to whole-chunk requests at this offset
 	requests  atomic.Int64
 	mu        sync.Mutex
 	parts     map[int][]byte
@@ -66,7 +67,11 @@ func (f *fakeTelegram) engine(t testing.TB) *Engine {
 				return err
 			}
 			return f.reply(server, req, func() error {
-				return server.SendResult(req, &tg.UploadFile{Type: &tg.StorageFileUnknown{}, Bytes: readChunk(f.data, r.Offset)})
+				if f.refuse > 0 && r.Offset == f.refuse && r.Limit == chunkSize {
+					return server.SendErr(req, tgerr.New(-503, "Timeout"))
+				}
+				data := f.data[min(r.Offset, int64(len(f.data))):min(r.Offset+int64(r.Limit), int64(len(f.data)))]
+				return server.SendResult(req, &tg.UploadFile{Type: &tg.StorageFileUnknown{}, Bytes: data})
 			})
 		}).
 		HandleFunc(tg.UploadSaveBigFilePartRequestTypeID, func(server *tgtest.Server, req *tgtest.Request) error {
@@ -155,6 +160,13 @@ func TestTransfersSurviveDropsAndFloods(t *testing.T) {
 	f.upload(t, e, filepath.Join(dir, "payload"))
 	f.flood.Store(true)
 	f.stream(t, e, chunkSize+77)
+}
+
+func TestDownloadReadsRefusedChunksInPieces(t *testing.T) {
+	for _, size := range []int{4 * chunkSize, 3*chunkSize + pieceSize, 3*chunkSize + 77} {
+		f := &fakeTelegram{data: testPayload(size), refuse: 3 * chunkSize}
+		f.download(t, f.engine(t), filepath.Join(t.TempDir(), "payload"), "1:a", "2:b")
+	}
 }
 
 func TestStreamsShareChunksAcrossBots(t *testing.T) {
