@@ -7,7 +7,7 @@ def get_version() -> str:
     """
     MAJOR = "1"
     MINOR = "8"
-    PATCH = "0"
+    PATCH = "5"
     return f"v{MAJOR}.{MINOR}.{PATCH}"
 
 
